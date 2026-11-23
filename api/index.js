@@ -11,6 +11,10 @@ const QR_TTL_MIN = 10;          // masa berlaku QRIS dinamis
 const CASH_TTL_MIN = 30;        // pesanan tunai belum dibayar dibatalkan otomatis
 const MAX_QTY = 20;
 const SESSION_HOURS = 12;
+const TZ = "Asia/Jakarta";      // batas "hari ini" untuk omzet & nomor struk
+const ORDER_RATE_LIMIT = 30;    // pesanan QR per IP per 10 menit (pelanggan satu wifi berbagi IP)
+const PAY_METHODS = ["tunai", "qris", "kartu", "transfer"];
+const SCHEMA_VERSION = 2;
 
 const DEFAULT_MENU = [
   ["m01","Espresso","Kopi",18000,"Satu shot, house blend Gayo–Toraja"],
@@ -38,7 +42,11 @@ const DEFAULT_TABLES = [
 let pool = null;
 function db() {
   if (!process.env.DATABASE_URL) throw fail(503, "Database belum tersambung. Pasang Neon di Vercel dan hubungkan ke project ini, lalu deploy ulang.");
-  if (!pool) pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10000 });
+  if (!pool) {
+    pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10000 });
+    // Neon memutus koneksi idle (scale-to-zero). Tanpa listener ini, Node menganggapnya error fatal dan proses mati.
+    pool.on("error", e => console.error("pg idle client:", e.message));
+  }
   return pool;
 }
 function fail(status, message, extra) { const e = new Error(message); e.status = status; e.expose = true; if (extra) e.extra = extra; return e; }
@@ -59,8 +67,38 @@ function ready() {
 async function migrate() {
   await tx(async c => {
     await c.query("SELECT pg_advisory_xact_lock(820417)");
+    await c.query("CREATE TABLE IF NOT EXISTS settings (key text PRIMARY KEY, value text NOT NULL)");
+    const { rows: [v] } = await c.query("SELECT value FROM settings WHERE key='schema_version'");
+    const ver = Number(v?.value || 0);
+    if (ver >= SCHEMA_VERSION) return;
+    if (ver < 1) await migrateV1(c);
+    if (ver < 2) await migrateV2(c);
+    await c.query("INSERT INTO settings (key,value) VALUES ('schema_version',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", [String(SCHEMA_VERSION)]);
+  });
+}
+// v2: penjualan langsung di kasir, metode bayar, kembalian, nomor struk.
+async function migrateV2(c) {
+  await c.query(`
+    ALTER TABLE orders ALTER COLUMN table_id DROP NOT NULL;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'qr';
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_type text NOT NULL DEFAULT 'dine_in';
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS tendered integer;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS change_given integer;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS receipt_no text UNIQUE;
+    ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_pay_method_check;
+    ALTER TABLE orders ADD CONSTRAINT orders_pay_method_check CHECK (pay_method IN ('tunai','qris','kartu','transfer'));
+    ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_source_check;
+    ALTER TABLE orders ADD CONSTRAINT orders_source_check CHECK (source IN ('qr','kasir'));
+    ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_order_type_check;
+    ALTER TABLE orders ADD CONSTRAINT orders_order_type_check CHECK (order_type IN ('dine_in','takeaway'));
+    ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_change_check;
+    ALTER TABLE orders ADD CONSTRAINT orders_change_check CHECK (change_given IS NULL OR change_given >= 0);
+    CREATE TABLE IF NOT EXISTS receipt_seq (day date PRIMARY KEY, n integer NOT NULL);
+    CREATE INDEX IF NOT EXISTS orders_paid ON orders (paid_at);
+  `);
+}
+async function migrateV1(c) {
     await c.query(`
-      CREATE TABLE IF NOT EXISTS settings (key text PRIMARY KEY, value text NOT NULL);
       CREATE TABLE IF NOT EXISTS dining_tables (
         id text PRIMARY KEY, name text NOT NULL, area text, qr_token text NOT NULL UNIQUE,
         active boolean NOT NULL DEFAULT true, sort integer NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now());
@@ -110,7 +148,6 @@ async function migrate() {
         await c.query("INSERT INTO dining_tables (id,name,area,qr_token,sort) VALUES ($1,$2,$3,$4,$5)", ["t" + token(6), name, area, token(9), i++]);
     }
     await c.query("INSERT INTO settings (key,value) VALUES ('brand','Kedai Rindang') ON CONFLICT DO NOTHING");
-  });
 }
 
 /* ---------------- helpers ---------------- */
@@ -131,6 +168,81 @@ const RE_ID = /^[A-Za-z0-9_-]{2,40}$/;
 const ms = d => (d ? new Date(d).getTime() : null);
 const demoPay = () => process.env.DEMO_PAYMENTS === "1";
 const brand = async () => (await q("SELECT value FROM settings WHERE key='brand'")).rows[0]?.value || "Kedai";
+const RE_IDEM = /^[A-Za-z0-9_-]{8,64}$/;
+const rupiah = n => "Rp" + Number(n).toLocaleString("id-ID");
+
+/* ---------------- harga, kode, pembayaran ---------------- */
+function parseItems(list) {
+  if (!Array.isArray(list) || !list.length || list.length > 30) throw fail(400, "Keranjang kosong atau terlalu banyak item.");
+  const want = new Map();
+  for (const it of list) {
+    const id = need(RE_ID, it && it.menuId, "Item tidak valid.");
+    const qty = Number(it.qty);
+    if (!Number.isInteger(qty) || qty < 1) throw fail(400, "Jumlah item tidak valid.");
+    want.set(id, Math.min(MAX_QTY, (want.get(id) || 0) + qty));
+  }
+  return want;
+}
+// Harga selalu diambil dari database, bukan dari browser.
+async function priceItems(c, want) {
+  const { rows: menu } = await c.query("SELECT id,name,price,available FROM menu_items WHERE id = ANY($1::text[])", [[...want.keys()]]);
+  const byId = new Map(menu.map(m => [m.id, m]));
+  const items = [];
+  for (const [id, qty] of want) {
+    const m = byId.get(id);
+    if (!m) throw fail(409, "Ada menu yang sudah tidak tersedia. Muat ulang menu.", { refresh: true });
+    if (!m.available) throw fail(409, `${m.name} baru saja habis. Hapus dari keranjang dulu.`, { refresh: true });
+    items.push({ id, name: m.name, price: m.price, qty });
+  }
+  const subtotal = items.reduce((s, i) => s + i.price * i.qty, 0);
+  const service = Math.round(subtotal * SERVICE_RATE);
+  const tax = Math.round((subtotal + service) * TAX_RATE);
+  return { items, subtotal, service, tax, total: subtotal + service + tax };
+}
+async function insertItems(c, orderId, items) {
+  for (const i of items)
+    await c.query("INSERT INTO order_items (order_id, menu_id, name, price, qty) VALUES ($1,$2,$3,$4,$5)", [orderId, i.id, i.name, i.price, i.qty]);
+}
+async function newCode(c, prefix) {
+  for (let k = 0; k < 6; k++) {
+    const cand = prefix + "-" + crypto.randomInt(100, 1000);
+    const { rows: [x] } = await c.query("SELECT 1 FROM orders WHERE code=$1 AND created_at > now() - interval '18 hours'", [cand]);
+    if (!x) return cand;
+  }
+  return prefix + "-" + crypto.randomInt(1000, 10000);
+}
+// Nomor struk berurutan per hari (zona TZ), mis. 261123-0042. Dipanggil di dalam transaksi pelunasan.
+async function assignReceipt(c, orderId) {
+  const { rows: [r] } = await c.query(
+    `INSERT INTO receipt_seq (day, n) VALUES ((now() AT TIME ZONE $1)::date, 1)
+     ON CONFLICT (day) DO UPDATE SET n = receipt_seq.n + 1
+     RETURNING to_char(day, 'YYMMDD') || '-' || lpad(n::text, 4, '0') AS no`, [TZ]);
+  await c.query("UPDATE orders SET receipt_no=$2 WHERE id=$1", [orderId, r.no]);
+  return r.no;
+}
+function payMethod(v) {
+  if (typeof v !== "string" || !PAY_METHODS.includes(v)) throw fail(400, "Pilih metode pembayaran.");
+  return v;
+}
+// Uang diterima & kembalian. Non-tunai selalu pas; nomor referensi EDC/transfer opsional.
+function settle(method, total, tendered, ref) {
+  if (method === "tunai") {
+    const t = tendered === undefined || tendered === null || tendered === "" ? total : Number(tendered);
+    if (!Number.isInteger(t) || t < total) throw fail(400, `Uang diterima kurang dari total ${rupiah(total)}.`);
+    if (t > total + 10000000) throw fail(400, "Jumlah uang diterima tidak masuk akal. Periksa lagi.");
+    return { tendered: t, change: t - total, ref: "TUNAI" };
+  }
+  const r = str(ref, 40, "No. referensi").replace(/[^\w\- ]/g, "");
+  return { tendered: total, change: 0, ref: method.toUpperCase() + (r ? " " + r : "") };
+}
+// Dua request dengan idempotency key sama yang datang bersamaan: yang kalah balapan memakai pesanan pemenang.
+async function onDupeIdem(e, idem) {
+  if (e && e.code === "23505" && /idem/.test(e.constraint || "")) {
+    const { rows: [d] } = await q("SELECT id FROM orders WHERE idem=$1", [idem]);
+    if (d) return { id: d.id, dupe: true };
+  }
+  throw e;
+}
 
 function menuOut(r) {
   return { id: r.id, name: r.name, cat: r.cat, price: r.price, desc: r.descr || "", available: r.available,
@@ -149,7 +261,8 @@ async function loadOrders(where, params, limit = 300) {
     customerName: r.customer_name || "", note: r.note || "",
     subtotal: r.subtotal, service: r.service, tax: r.tax, total: r.total,
     payMethod: r.pay_method, payStatus: r.pay_status, status: r.status, payRef: r.pay_ref || "",
-    cancelledBy: r.cancelled_by || "",
+    cancelledBy: r.cancelled_by || "", source: r.source || "qr", orderType: r.order_type || "dine_in",
+    tendered: r.tendered, change: r.change_given, receiptNo: r.receipt_no || "",
     createdAt: ms(r.created_at), paidAt: ms(r.paid_at), expiresAt: ms(r.expires_at), items: by.get(r.id) || []
   }));
 }
@@ -202,61 +315,35 @@ const PUBLIC = {
   async order(b, req) {
     const t = await tableByToken(b.token);
     const session = need(RE_SESSION, b.session, "Sesi tidak valid. Muat ulang halaman.");
-    const idem = need(/^[A-Za-z0-9_-]{8,64}$/, b.idem, "Permintaan tidak valid.");
-    const pay = b.pay === "tunai" ? "tunai" : b.pay === "qris" ? "qris" : null;
+    const idem = need(RE_IDEM, b.idem, "Permintaan tidak valid.");
+    const pay = b.pay === "tunai" ? "tunai" : b.pay === "qris" ? "qris" : null;   // "tunai" di sini = bayar di kasir
     if (!pay) throw fail(400, "Pilih cara bayar.");
     if (pay === "qris" && !demoPay()) throw fail(400, "Pembayaran QRIS belum aktif. Pilih bayar di kasir.");
     const name = str(b.name, 40, "Nama"), note = str(b.note, 200, "Catatan");
-    if (!Array.isArray(b.items) || !b.items.length || b.items.length > 30) throw fail(400, "Keranjang kosong atau terlalu banyak item.");
-    const want = new Map();
-    for (const it of b.items) {
-      const id = need(RE_ID, it && it.menuId, "Item tidak valid.");
-      const qty = Number(it.qty);
-      if (!Number.isInteger(qty) || qty < 1) throw fail(400, "Jumlah item tidak valid.");
-      want.set(id, Math.min(MAX_QTY, (want.get(id) || 0) + qty));
-    }
+    const want = parseItems(b.items);
     const ip = ipHash(req);
-    return await tx(async c => {
+    const r = await tx(async c => {
       const { rows: [dupe] } = await c.query("SELECT id FROM orders WHERE idem=$1", [idem]);
-      if (dupe) return { order: (await loadOrders("id=$1", [dupe.id]))[0] };
+      if (dupe) return { id: dupe.id };
       const { rows: [pending] } = await c.query(
         `SELECT id, code FROM orders WHERE device_session=$1 AND status='menunggu_bayar'
            AND ((pay_method='qris' AND expires_at > now()) OR (pay_method='tunai' AND created_at > now() - interval '${CASH_TTL_MIN} minutes'))
          LIMIT 1`, [session]);
       if (pending) throw fail(409, `Selesaikan dulu pembayaran pesanan ${pending.code}.`, { orderId: pending.id });
-      const { rows: [rate] } = await c.query("SELECT count(*)::int AS n FROM orders WHERE ip_hash=$1 AND created_at > now() - interval '10 minutes'", [ip]);
-      if (rate.n >= 8) throw fail(429, "Terlalu banyak pesanan dari perangkat ini. Tunggu beberapa menit atau pesan di kasir.");
-      const { rows: menu } = await c.query("SELECT id,name,price,available FROM menu_items WHERE id = ANY($1::text[])", [[...want.keys()]]);
-      const byId = new Map(menu.map(m => [m.id, m]));
-      const items = [];
-      for (const [id, qty] of want) {
-        const m = byId.get(id);
-        if (!m) throw fail(409, "Ada menu yang sudah tidak tersedia. Muat ulang menu.", { refresh: true });
-        if (!m.available) throw fail(409, `${m.name} baru saja habis. Hapus dari keranjang dulu.`, { refresh: true });
-        items.push({ id, name: m.name, price: m.price, qty });
-      }
-      const subtotal = items.reduce((s, i) => s + i.price * i.qty, 0);
-      const service = Math.round(subtotal * SERVICE_RATE);
-      const tax = Math.round((subtotal + service) * TAX_RATE);
-      const total = subtotal + service + tax;
-      const prefix = (t.area || "A").trim().charAt(0).toUpperCase() || "A";
-      let code = null;
-      for (let k = 0; k < 6 && !code; k++) {
-        const cand = prefix + "-" + crypto.randomInt(100, 1000);
-        const { rows: [x] } = await c.query("SELECT 1 FROM orders WHERE code=$1 AND created_at > now() - interval '18 hours'", [cand]);
-        if (!x) code = cand;
-      }
-      code = code || prefix + "-" + crypto.randomInt(1000, 10000);
+      const { rows: [rate] } = await c.query("SELECT count(*)::int AS n FROM orders WHERE ip_hash=$1 AND source='qr' AND created_at > now() - interval '10 minutes'", [ip]);
+      if (rate.n >= ORDER_RATE_LIMIT) throw fail(429, "Terlalu banyak pesanan dari jaringan ini. Tunggu beberapa menit atau pesan di kasir.");
+      const p = await priceItems(c, want);
+      const code = await newCode(c, (t.area || "A").trim().charAt(0).toUpperCase() || "A");
       const { rows: [o] } = await c.query(
         `INSERT INTO orders (code, table_id, table_name, customer_name, note, subtotal, service, tax, total, pay_method,
            device_session, idem, ip_hash, expires_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $10='qris' THEN now() + interval '${QR_TTL_MIN} minutes' END)
          RETURNING id`,
-        [code, t.id, t.name, name || null, note || null, subtotal, service, tax, total, pay, session, idem, ip]);
-      for (const i of items)
-        await c.query("INSERT INTO order_items (order_id, menu_id, name, price, qty) VALUES ($1,$2,$3,$4,$5)", [o.id, i.id, i.name, i.price, i.qty]);
-      return { orderId: o.id };
-    }).then(async r => r.order ? r : { order: (await loadOrders("id=$1", [r.orderId]))[0] });
+        [code, t.id, t.name, name || null, note || null, p.subtotal, p.service, p.tax, p.total, pay, session, idem, ip]);
+      await insertItems(c, o.id, p.items);
+      return { id: o.id };
+    }).catch(e => onDupeIdem(e, idem));
+    return { order: (await loadOrders("id=$1", [r.id]))[0] };
   },
 
   async mine(b) {
@@ -277,11 +364,14 @@ const PUBLIC = {
     if (!demoPay()) throw fail(403, "Simulasi pembayaran dimatikan.");
     const session = need(RE_SESSION, b.session, "Sesi tidak valid.");
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
-    const { rowCount } = await q(
-      `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(), pay_ref=$3
-        WHERE id=$1 AND device_session=$2 AND status='menunggu_bayar' AND pay_method='qris' AND expires_at > now()`,
-      [id, session, "SIM-QRIS-" + token(6).toUpperCase()]);
-    if (!rowCount) throw fail(409, "QR sudah kedaluwarsa atau pesanan sudah diproses.");
+    await tx(async c => {
+      const { rowCount } = await c.query(
+        `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(), pay_ref=$3, tendered=total, change_given=0
+          WHERE id=$1 AND device_session=$2 AND status='menunggu_bayar' AND pay_method='qris' AND expires_at > now()`,
+        [id, session, "SIM-QRIS-" + token(6).toUpperCase()]);
+      if (!rowCount) throw fail(409, "QR sudah kedaluwarsa atau pesanan sudah diproses.");
+      await assignReceipt(c, id);
+    });
     return { ok: true };
   },
 
@@ -337,7 +427,14 @@ const STAFF = {
               WHERE status='menunggu_bayar' AND pay_method='tunai' AND created_at < now() - interval '${CASH_TTL_MIN} minutes'`);
     const orders = await loadOrders("created_at > now() - interval '24 hours' OR status IN ('antri','diproses','siap')", []);
     const { rows: calls } = await q("SELECT table_id, table_name, at FROM waiter_calls WHERE active ORDER BY at");
-    return { orders, calls: calls.map(c => ({ tableId: c.table_id, tableName: c.table_name, at: ms(c.at) })), brand: await brand(), demoPay: demoPay() };
+    // Omzet dihitung di server (daftar pesanan di atas dibatasi 300 baris, jadi tidak boleh dijumlah di browser).
+    const { rows: sums } = await q(
+      `SELECT pay_method, count(*)::int AS n, coalesce(sum(total),0)::bigint AS total FROM orders
+        WHERE pay_status='paid' AND paid_at >= (date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)
+        GROUP BY pay_method`, [TZ]);
+    const summary = { total: 0, count: 0, byMethod: Object.fromEntries(PAY_METHODS.map(m => [m, 0])) };
+    for (const s of sums) { summary.total += Number(s.total); summary.count += s.n; summary.byMethod[s.pay_method] = Number(s.total); }
+    return { orders, summary, calls: calls.map(c => ({ tableId: c.table_id, tableName: c.table_name, at: ms(c.at) })), brand: await brand(), demoPay: demoPay() };
   },
   async status(b, req) {
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
@@ -350,14 +447,57 @@ const STAFF = {
     await audit(req, "status_" + b.to, id, { code: o.code });
     return { ok: true };
   },
+  // Kasir menerima pembayaran untuk pesanan QR "bayar di kasir" (tunai/QRIS/kartu/transfer).
   async cashpaid(b, req) {
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
-    const { rows: [o] } = await q(
-      `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(), pay_ref='TUNAI'
-        WHERE id=$1 AND status='menunggu_bayar' AND pay_method='tunai' RETURNING code, total`, [id]);
-    if (!o) throw fail(409, "Pesanan ini sudah dibayar atau dibatalkan.");
-    await audit(req, "terima_tunai", id, { code: o.code, total: o.total });
-    return { ok: true };
+    const method = payMethod(b.method === undefined ? "tunai" : b.method);
+    const o = await tx(async c => {
+      const { rows: [o] } = await c.query("SELECT code, total FROM orders WHERE id=$1 AND status='menunggu_bayar' AND pay_method='tunai' FOR UPDATE", [id]);
+      if (!o) throw fail(409, "Pesanan ini sudah dibayar atau dibatalkan.");
+      const p = settle(method, o.total, b.tendered, b.ref);
+      await c.query(
+        `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(),
+           pay_method=$2, pay_ref=$3, tendered=$4, change_given=$5 WHERE id=$1`, [id, method, p.ref, p.tendered, p.change]);
+      await assignReceipt(c, id);
+      return o;
+    });
+    await audit(req, "terima_bayar", id, { code: o.code, total: o.total, method });
+    return { order: (await loadOrders("id=$1", [id]))[0] };
+  },
+  // Penjualan langsung di kasir (pembeli datang ke kasir / bawa pulang). Langsung lunas & masuk dapur.
+  async posOrder(b, req) {
+    const idem = need(RE_IDEM, b.idem, "Permintaan tidak valid.");
+    const method = payMethod(b.method);
+    const type = b.type === "dine_in" || b.type === "takeaway" ? b.type : null;
+    if (!type) throw fail(400, "Pilih makan di sini atau bawa pulang.");
+    const name = str(b.name, 40, "Nama"), note = str(b.note, 200, "Catatan");
+    const want = parseItems(b.items);
+    let table = null;
+    if (type === "dine_in" && b.tableId) {
+      need(RE_ID, b.tableId, "Meja tidak valid.");
+      table = (await q("SELECT id, name FROM dining_tables WHERE id=$1 AND active", [b.tableId])).rows[0];
+      if (!table) throw fail(404, "Meja tidak ditemukan. Muat ulang halaman.");
+    }
+    const ip = ipHash(req);
+    const r = await tx(async c => {
+      const { rows: [dupe] } = await c.query("SELECT id FROM orders WHERE idem=$1", [idem]);
+      if (dupe) return { id: dupe.id, dupe: true };
+      const p = await priceItems(c, want);
+      const pay = settle(method, p.total, b.tendered, b.ref);
+      const code = await newCode(c, "K");
+      const { rows: [o] } = await c.query(
+        `INSERT INTO orders (code, table_id, table_name, customer_name, note, subtotal, service, tax, total,
+           pay_method, pay_status, status, device_session, idem, ip_hash, source, order_type, tendered, change_given, pay_ref, paid_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'paid','antri','kasir',$11,$12,'kasir',$13,$14,$15,$16,now()) RETURNING id`,
+        [code, table ? table.id : null, table ? table.name : type === "takeaway" ? "Bawa pulang" : "Makan di tempat",
+         name || null, note || null, p.subtotal, p.service, p.tax, p.total,
+         method, idem, ip, type, pay.tendered, pay.change, pay.ref]);
+      await insertItems(c, o.id, p.items);
+      await assignReceipt(c, o.id);
+      return { id: o.id, code, total: p.total };
+    }).catch(e => onDupeIdem(e, idem));
+    if (!r.dupe) await audit(req, "jual_kasir", r.id, { code: r.code, total: r.total, method });
+    return { order: (await loadOrders("id=$1", [r.id]))[0] };
   },
   async resolveCall(b) {
     const id = need(RE_ID, b.id, "Meja tidak valid.");

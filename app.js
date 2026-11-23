@@ -2,18 +2,23 @@
 /* ================== Konfigurasi ================== */
 const TAX_RATE = 0.10, SERVICE_RATE = 0.05;
 const MAX_QTY = 20;
-const CATS = ["Kopi", "Non-Kopi", "Makanan", "Camilan"];
 const BEST = new Set(["m03","m07","m10"]);
+const PAY = {tunai:"Tunai", qris:"QRIS", kartu:"Kartu debit/kredit", transfer:"Transfer bank"};
+const PAY_SHORT = {tunai:"Tunai", qris:"QRIS", kartu:"Kartu", transfer:"Transfer"};
+const VIEWS = ["kasir","pesanan","dapur","meja","menu"];
 
 /* ================== State ================== */
 const S = {
   mode:"", loading:true, error:"", net:true, brand:"Kedai Rindang", demoPay:true,
-  table:null, menu:[], orders:[], calls:[], tables:[], staff:false, staffChecked:false
+  table:null, menu:[], orders:[], calls:[], tables:[], staff:false, staffChecked:false,
+  summary:{total:0, count:0, byMethod:{}}
 };
 const UI = {
-  view:"kasir", token:null, cat:"Kopi", cart:{}, sheet:false, custName:"", note:"", pay:"qris",
-  filter:"aktif", open:{}, activeOrderId:null, lastCall:0, confirm:null, modal:null, busy:false, idem:null, brandDraft:null
+  view:"kasir", token:null, cat:"", cart:{}, sheet:false, custName:"", note:"", pay:"qris",
+  filter:"aktif", open:{}, activeOrderId:null, lastCall:0, confirm:null, modal:null, busy:false, idem:null, brandDraft:null,
+  pos:{cart:{}, type:"takeaway", tableId:"", name:"", note:"", cat:"", q:"", idem:null}
 };
+let PAPER="58"; try { if(localStorage.getItem("kr_paper")==="80") PAPER="80"; } catch(e) {}
 
 /* ================== Util ================== */
 function rid(n){ const a="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"; const b=new Uint8Array(n); crypto.getRandomValues(b); let s=""; for(const x of b) s+=a[x%a.length]; return s; }
@@ -25,8 +30,12 @@ function rp(n){ return "Rp" + Math.round(Number(n)||0).toLocaleString("id-ID"); 
 function ago(ts){ if(!ts) return ""; const m=Math.floor((Date.now()-ts)/60000); if(m<1) return "baru saja"; if(m<60) return m+" mnt lalu"; return Math.floor(m/60)+" jam lalu"; }
 function mins(ts){ return ts ? Math.max(0,Math.floor((Date.now()-ts)/60000)) : 0; }
 function clock(ts){ return ts ? new Date(ts).toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit"}) : ""; }
-function startOfDay(){ const d=new Date(); d.setHours(0,0,0,0); return d.getTime(); }
 function menuById(id){ return S.menu.find(m=>m.id===id); }
+function cats(){ const out=[]; for(const m of S.menu) if(m.cat && !out.includes(m.cat)) out.push(m.cat); return out; }
+function num(n){ return Math.round(Number(n)||0).toLocaleString("id-ID"); }
+function digits(v){ const s=String(v==null?"":v).replace(/\D/g,""); return s ? Number(s) : null; }
+function dateTime(ts){ return ts ? new Date(ts).toLocaleString("id-ID",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : ""; }
+function payLabel(o){ return o.status==="menunggu_bayar" && o.payMethod==="tunai" ? "Bayar di kasir" : (PAY_SHORT[o.payMethod]||o.payMethod); }
 function calc(items){
   const subtotal=items.reduce((s,i)=>s+i.price*i.qty,0);
   const service=Math.round(subtotal*SERVICE_RATE);
@@ -81,7 +90,7 @@ async function loadTable(){
   S.loading=false; render();
 }
 async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); S.orders=j.orders; render(); } catch(e) {} }
-async function loadBoard(){ try { const j=await api("board"); S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.loading=false; render(); } catch(e) {} }
+async function loadBoard(){ try { const j=await api("board"); S.orders=j.orders; S.calls=j.calls; S.summary=j.summary||S.summary; S.brand=j.brand; S.demoPay=j.demoPay; S.loading=false; render(); } catch(e) {} }
 async function loadMenuAll(){ try { const j=await api("menuAll"); S.menu=j.menu; render(); } catch(e) {} }
 async function loadTables(){ try { const j=await api("tables"); S.tables=j.tables; render(); } catch(e) {} }
 
@@ -312,6 +321,9 @@ function myOrders(){ return S.orders.slice().sort((a,b)=>b.createdAt-a.createdAt
 function cartItems(){
   return Object.entries(UI.cart).filter(([,q])=>q>0).map(([id,qty])=>{ const m=menuById(id); return m?{menuId:id,name:m.name,price:m.price,qty}:null; }).filter(Boolean);
 }
+function posItems(){
+  return Object.entries(UI.pos.cart).filter(([,q])=>q>0).map(([id,qty])=>{ const m=menuById(id); return m?{menuId:id,name:m.name,price:m.price,qty}:null; }).filter(Boolean);
+}
 const A = {
   nav(d){ go(d.v); },
   cat(d){ UI.cat=d.v; render(); },
@@ -349,7 +361,54 @@ const A = {
   async doneCall(d){ if(await attempt(api("resolveCall",{id:d.id}))) loadBoard(); },
   filter(d){ UI.filter=d.v; render(); },
   toggleOpen(d){ UI.open[d.id]=!UI.open[d.id]; render(); },
-  async cashPaid(d){ if(await attempt(api("cashpaid",{id:d.id}),"Pembayaran tunai dicatat. Pesanan masuk ke dapur.")) loadBoard(); },
+  cashPaid(d){
+    const o=S.orders.find(x=>x.id===d.id); if(!o) return;
+    UI.modal={kind:"pay", src:"order", orderId:o.id, code:o.code, total:o.total, method:"tunai", tendered:"", ref:""}; renderModal();
+  },
+  // kasir: jual langsung
+  posAdd(d){ const m=menuById(d.id); if(!m||m.available===false) return; UI.pos.cart[d.id]=Math.min(MAX_QTY,(UI.pos.cart[d.id]||0)+1); render(); },
+  posDec(d){ UI.pos.cart[d.id]=Math.max(0,(UI.pos.cart[d.id]||0)-1); if(!UI.pos.cart[d.id]) delete UI.pos.cart[d.id]; render(); },
+  posClear(){ UI.pos.cart={}; UI.pos.idem=null; render(); },
+  posType(d){ UI.pos.type=d.v; render(); },
+  posCat(d){ UI.pos.cat=d.v; UI.pos.q=""; render(); },
+  posPay(){
+    const items=posItems(); if(!items.length) return toast("Belum ada item di pesanan.");
+    UI.pos.idem=UI.pos.idem||rid(20);
+    UI.modal={kind:"pay", src:"pos", total:calc(items).total, method:"tunai", tendered:"", ref:""}; renderModal();
+  },
+  payMethod(d){ const m=UI.modal; if(!m) return; m.method=d.v; renderModal(); },
+  payQuick(d){ const m=UI.modal; if(!m) return; m.tendered=String(d.v); renderModal(); },
+  async payGo(){
+    const m=UI.modal; if(!m||m.kind!=="pay"||UI.busy) return;
+    const tendered = m.method==="tunai" ? digits(m.tendered) : undefined;
+    if (m.method==="tunai" && !(tendered>=m.total)) return toast("Uang diterima kurang dari total.","crit");
+    UI.busy=true; renderModal();
+    try {
+      let j;
+      if (m.src==="pos") {
+        const p=UI.pos;
+        j=await api("posOrder",{idem:p.idem, type:p.type, tableId:p.type==="dine_in"?p.tableId:"", name:p.name, note:p.note,
+          items:posItems().map(i=>({menuId:i.menuId, qty:i.qty})), method:m.method, tendered, ref:m.ref});
+        UI.pos={...UI.pos, cart:{}, name:"", note:"", tableId:"", idem:null};
+      } else {
+        j=await api("cashpaid",{id:m.orderId, method:m.method, tendered, ref:m.ref});
+      }
+      UI.modal={kind:"receipt", order:j.order, fresh:true};
+      loadBoard();
+    } catch(e) {
+      if (m.src==="pos" && !e.net) UI.pos.idem=null;   // gagal di server → transaksi berikutnya pakai kunci baru
+      if (e.data && e.data.refresh) loadMenuAll();
+      if (e.status===409 && m.src==="order") { UI.modal=null; loadBoard(); }
+      toast(e.message,"crit");
+    } finally { UI.busy=false; renderModal(); render(); }
+  },
+  receipt(d){ const o=S.orders.find(x=>x.id===d.id); if(!o) return; UI.modal={kind:"receipt", order:o}; renderModal(); },
+  paper(d){ PAPER=d.v==="80"?"80":"58"; try { localStorage.setItem("kr_paper",PAPER); } catch(e) {} renderModal(); },
+  printReceipt(){
+    const m=UI.modal; if(!m||!m.order) return;
+    document.getElementById("print").innerHTML=receiptHtml(m.order);
+    window.print();
+  },
   async status(d){ await attempt(api("status",{id:d.id,to:d.v})); loadBoard(); },
   askCancel(d){ UI.confirm={kind:"cancel", id:d.id}; render(); },
   askRotate(d){ UI.confirm={kind:"rotate", id:d.id}; render(); },
@@ -367,10 +426,10 @@ const A = {
   openLink(d){ window.open(d.v, "_blank", "noopener"); },
   async preview(d){
     const t=S.tables.find(x=>x.id===d.id); if(!t) return;
-    const blob=await cardBlob(t); UI.modal={t, url:URL.createObjectURL(blob), blob}; renderModal();
+    const blob=await cardBlob(t); UI.modal={kind:"card", t, url:URL.createObjectURL(blob), blob}; renderModal();
   },
-  closeModal(){ if(UI.modal) URL.revokeObjectURL(UI.modal.url); UI.modal=null; renderModal(); },
-  dlCard(){ const m=UI.modal; if(m) saveBlob("kartu-"+slug(m.t.name)+".png", m.blob); },
+  closeModal(){ if(UI.busy) return; if(UI.modal && UI.modal.url) URL.revokeObjectURL(UI.modal.url); UI.modal=null; renderModal(); },
+  dlCard(){ const m=UI.modal; if(m && m.kind==="card") saveBlob("kartu-"+slug(m.t.name)+".png", m.blob); },
   async dlAll(){
     if (typeof JSZip==="undefined") return toast("Pustaka ZIP gagal dimuat.","crit");
     UI.busy=true; render();
@@ -404,7 +463,7 @@ async function cardBlob(t){
 
 /* ================== Routing ================== */
 function go(h){ applyHash(h); try { if(location.hash.slice(1)!==h) history.replaceState(null,"","#"+h); } catch(e) {} }
-function applyHash(h){ UI.view=["kasir","dapur","meja","menu"].includes(h)?h:"kasir"; window.scrollTo(0,0); render(); }
+function applyHash(h){ UI.view=VIEWS.includes(h)?h:"kasir"; window.scrollTo(0,0); render(); }
 window.addEventListener("hashchange", ()=>{ if(S.mode==="staff") applyHash(location.hash.slice(1)); });
 
 /* ================== Render: staff ================== */
@@ -418,7 +477,7 @@ function staffTop(){
   const tab=(v,l,b,cls)=>`<button class="tab" data-act="nav" data-v="${v}" ${UI.view===v?'aria-current="page"':""}>${l}${b?`<span class="badge ${cls||""}">${b}</span>`:""}</button>`;
   return `<header class="top"><div class="top-in">
     <div class="brand"><b>${esc(S.brand)}</b><span>Dashboard staf</span></div>
-    <nav class="tabs" aria-label="Halaman staf">${tab("kasir","Kasir",unpaid+S.calls.length)}${tab("dapur","Dapur",kitchen,"info")}${tab("meja","QR Meja")}${tab("menu","Menu & stok")}</nav>
+    <nav class="tabs" aria-label="Halaman staf">${tab("kasir","Kasir")}${tab("pesanan","Pesanan",unpaid+S.calls.length)}${tab("dapur","Dapur",kitchen,"info")}${tab("meja","QR Meja")}${tab("menu","Menu & stok")}</nav>
     <div class="grow"></div>${netPill()}<button class="btn" data-act="logout">Keluar</button>
   </div></header>`;
 }
@@ -427,12 +486,54 @@ function confirmBar(id, kind){
   const msg = kind==="cancel" ? "Batalkan pesanan ini?" : "Ganti kode QR? Kartu lama di meja langsung tidak berlaku.";
   return `<div class="banner t-crit"><span class="grow">${msg}</span><button class="btn" data-act="noConfirm">Tidak</button><button class="btn primary" style="background:var(--crit);border-color:var(--crit)" data-act="yesConfirm">Ya, lanjutkan</button></div>`;
 }
+/* ---------- Kasir: jual langsung ---------- */
 function renderKasir(){
-  const sod=startOfDay();
-  const today=S.orders.filter(o=>o.createdAt>=sod && o.status!=="batal");
-  const paid=today.filter(o=>o.payStatus==="paid");
-  const omzet=paid.reduce((s,o)=>s+(o.total||0),0);
-  const qris=paid.filter(o=>o.payMethod==="qris").reduce((s,o)=>s+(o.total||0),0);
+  const p=UI.pos, all=cats();
+  if (p.cat && !all.includes(p.cat)) p.cat="";
+  const q=p.q.trim().toLowerCase();
+  const list=S.menu.filter(m=> q ? (m.name.toLowerCase().includes(q) || m.cat.toLowerCase().includes(q)) : (!p.cat || m.cat===p.cat));
+  const items=posItems(), tot=calc(items), n=items.reduce((s,i)=>s+i.qty,0);
+  const chip=(v,l)=>`<button class="chip" data-act="posCat" data-v="${esc(v)}" aria-pressed="${!q && p.cat===v}">${esc(l)}</button>`;
+  const seg=(v,l)=>`<button data-act="posType" data-v="${v}" aria-pressed="${p.type===v}">${l}</button>`;
+  return `<div class="pos">
+    <section class="pos-menu" aria-label="Pilih menu">
+      <input type="search" id="posQ" class="search" placeholder="Cari menu…" autocomplete="off" data-bind="pos.q" data-live="1" value="${esc(p.q)}" aria-label="Cari menu">
+      <nav class="chips" aria-label="Kategori">${chip("","Semua")}${all.map(c=>chip(c,c)).join("")}</nav>
+      <div class="pgrid">${list.length?list.map(m=>{ const so=m.available===false, c=p.cart[m.id]||0;
+        return `<button class="card ptile ${so?"so":""} ${c?"in":""}" data-act="posAdd" data-id="${esc(m.id)}" ${so?"disabled":""} aria-label="Tambah ${esc(m.name)}">
+          <img src="${imgOf(m)}" alt="" width="480" height="360" loading="lazy">
+          <span class="pn">${esc(m.name)}</span>
+          <span class="pp num">${so?"Habis":rp(m.price)}</span>
+          ${c?`<span class="pq num">${c}</span>`:""}
+        </button>`;}).join(""):`<div class="empty" style="grid-column:1/-1">${S.menu.length?"Menu tidak ditemukan.":"Memuat menu…"}</div>`}</div>
+    </section>
+    <aside class="card pos-cart" id="posCart" aria-label="Pesanan baru">
+      <div class="row"><h2 class="grow">Pesanan baru</h2>${n?`<button class="btn ghost" data-act="posClear">Kosongkan</button>`:""}</div>
+      <div class="seg" role="group" aria-label="Jenis pesanan">${seg("takeaway","Bawa pulang")}${seg("dine_in","Makan di sini")}</div>
+      ${p.type==="dine_in"?`<label class="f" for="posTable">Meja (opsional)<select id="posTable" data-bind="pos.tableId"><option value="">Tanpa nomor meja</option>${S.tables.map(t=>`<option value="${esc(t.id)}" ${p.tableId===t.id?"selected":""}>${esc(t.name)}</option>`).join("")}</select></label>`:""}
+      <div class="pitems">${items.length?items.map(i=>`<div class="pitem">
+          <div class="grow"><b>${esc(i.name)}</b><div class="small muted num">${rp(i.price)}</div></div>
+          <div class="step"><button data-act="posDec" data-id="${esc(i.menuId)}" aria-label="Kurangi ${esc(i.name)}">−</button><span class="num">${i.qty}</span><button data-act="posAdd" data-id="${esc(i.menuId)}" aria-label="Tambah ${esc(i.name)}">+</button></div>
+          <div class="num" style="min-width:76px;text-align:right;font-weight:700">${rp(i.price*i.qty)}</div>
+        </div>`).join(""):`<div class="empty small">Ketuk menu di kiri untuk menambah item.</div>`}</div>
+      <label class="f" for="posName">Nama pelanggan (opsional)<input type="text" id="posName" maxlength="40" autocomplete="off" data-bind="pos.name" value="${esc(p.name)}" placeholder="untuk dipanggil saat siap"></label>
+      <label class="f" for="posNote">Catatan dapur (opsional)<textarea id="posNote" maxlength="200" data-bind="pos.note" placeholder="mis. less sugar, tanpa es">${esc(p.note)}</textarea></label>
+      <div class="num" style="display:grid;gap:4px">
+        <div class="line"><span class="muted">Subtotal</span><span>${rp(tot.subtotal)}</span></div>
+        <div class="line"><span class="muted">Layanan ${SERVICE_RATE*100}%</span><span>${rp(tot.service)}</span></div>
+        <div class="line"><span class="muted">PB1 ${TAX_RATE*100}%</span><span>${rp(tot.tax)}</span></div>
+        <div class="line total"><span>Total</span><span>${rp(tot.total)}</span></div>
+      </div>
+      <button class="btn primary block lg" data-act="posPay" ${n?"":"disabled"}>Bayar ${n?rp(tot.total):""}</button>
+    </aside>
+    ${n?`<div class="pos-bar"><button class="btn block lg" data-act="scrollCart">${n} item · ${rp(tot.total)}</button><button class="btn primary lg" data-act="posPay">Bayar</button></div>`:""}
+  </div>`;
+}
+
+/* ---------- Pesanan (QR & riwayat hari ini) ---------- */
+function renderPesanan(){
+  const sm=S.summary||{total:0,count:0,byMethod:{}};
+  const parts=Object.keys(PAY_SHORT).filter(k=>sm.byMethod&&sm.byMethod[k]).map(k=>`${PAY_SHORT[k]} ${rp(sm.byMethod[k])}`);
   const unpaid=S.orders.filter(o=>o.status==="menunggu_bayar"&&!isExpired(o));
   const inK=S.orders.filter(o=>["antri","diproses","siap"].includes(o.status));
   const F={aktif:o=>!["selesai","batal"].includes(o.status), bayar:o=>o.status==="menunggu_bayar", dapur:o=>["antri","diproses","siap"].includes(o.status), selesai:o=>o.status==="selesai", batal:o=>o.status==="batal", semua:()=>true};
@@ -440,8 +541,8 @@ function renderKasir(){
   const chip=(v,l)=>`<button class="chip" data-act="filter" data-v="${v}" aria-pressed="${UI.filter===v}">${l}</button>`;
   return `
   <section class="tiles" aria-label="Ringkasan hari ini">
-    <div class="card tile"><span class="k">Omzet dibayar hari ini</span><span class="v num">${rp(omzet)}</span><span class="s num">QRIS ${rp(qris)} · Tunai ${rp(omzet-qris)}</span></div>
-    <div class="card tile"><span class="k">Pesanan hari ini</span><span class="v num">${today.length}</span><span class="s num">Rata-rata ${rp(paid.length?omzet/paid.length:0)} per nota</span></div>
+    <div class="card tile"><span class="k">Omzet dibayar hari ini</span><span class="v num">${rp(sm.total)}</span><span class="s num">${parts.length?parts.join(" · "):"Belum ada pembayaran"}</span></div>
+    <div class="card tile"><span class="k">Transaksi lunas hari ini</span><span class="v num">${sm.count}</span><span class="s num">Rata-rata ${rp(sm.count?sm.total/sm.count:0)} per nota</span></div>
     <div class="card tile"><span class="k">Menunggu bayar</span><span class="v num" style="color:${unpaid.length?"var(--warn)":"inherit"}">${unpaid.length}</span><span class="s">Belum masuk dapur</span></div>
     <div class="card tile"><span class="k">Di dapur / siap antar</span><span class="v num">${inK.length}</span><span class="s">${inK.filter(o=>o.status==="siap").length} siap diantar</span></div>
   </section>
@@ -456,20 +557,21 @@ function orderRow(o){
   const n=(o.items||[]).reduce((s,i)=>s+i.qty,0);
   let acts="";
   if (o.status==="menunggu_bayar"){
-    if (o.payMethod==="tunai") acts+=`<button class="btn primary" data-act="cashPaid" data-id="${esc(o.id)}">Terima tunai ${rp(o.total)}</button>`;
+    if (o.payMethod==="tunai") acts+=`<button class="btn primary" data-act="cashPaid" data-id="${esc(o.id)}">Terima pembayaran ${rp(o.total)}</button>`;
     acts+=`<button class="btn danger" data-act="askCancel" data-id="${esc(o.id)}">Batalkan</button>`;
   }
   if (o.status==="siap") acts+=`<button class="btn primary" data-act="status" data-v="selesai" data-id="${esc(o.id)}">Sudah diantar</button>`;
+  if (o.payStatus==="paid") acts+=`<button class="btn" data-act="receipt" data-id="${esc(o.id)}">Struk</button>`;
   return `<article class="card order"><div class="stripe ${st.tone}"></div><div class="body">
     <div class="head">
-      <div><div class="code">${esc(o.code)}</div><div class="small muted">${esc(o.tableName)} · ${clock(o.createdAt)}</div></div>
+      <div><div class="code">${esc(o.code)}</div><div class="small muted">${o.source==="kasir"?"Kasir · ":""}${esc(o.tableName)} · ${clock(o.createdAt)}</div></div>
       <button class="btn ghost" style="justify-content:flex-start;text-align:left;padding:4px 0" data-act="toggleOpen" data-id="${esc(o.id)}" aria-expanded="${!!open}">
         <span>${esc(o.customerName||"Tanpa nama")} · ${n} item<br><span class="small muted">${open?"Sembunyikan rincian":"Lihat rincian"}</span></span></button>
-      <div style="text-align:right"><div class="num" style="font-weight:700">${rp(o.total)}</div><div class="small muted">${o.payMethod==="qris"?"QRIS":"Tunai"}</div></div>
+      <div style="text-align:right"><div class="num" style="font-weight:700">${rp(o.total)}</div><div class="small muted">${esc(payLabel(o))}</div></div>
       <span class="pill t-${st.tone}">${st.label}</span>
     </div>
     ${open?`<div class="items">${(o.items||[]).map(i=>`<div><span>${i.qty}× ${esc(i.name)}</span><span class="num">${rp(i.price*i.qty)}</span></div>`).join("")}
-      <div class="small muted"><span>Subtotal ${rp(o.subtotal)} · Layanan ${rp(o.service)} · PB1 ${rp(o.tax)}</span><span class="mono">${esc(o.payRef||"")}</span></div></div>`:""}
+      <div class="small muted"><span>Subtotal ${rp(o.subtotal)} · Layanan ${rp(o.service)} · PB1 ${rp(o.tax)}</span><span class="mono">${esc(o.receiptNo?"No. "+o.receiptNo+" · ":"")}${esc(o.payRef||"")}</span></div></div>`:""}
     ${o.note?`<div class="note"><b>Catatan:</b> ${esc(o.note)}</div>`:""}
     ${acts?`<div class="row">${acts}</div>`:""}
     ${confirmBar(o.id,"cancel")}
@@ -561,11 +663,12 @@ function renderCustomer(){
   if (ao) return phone(head(t)+orderScreen(ao,t));
   const items=cartItems(); const tot=calc(items); const n=items.reduce((s,i)=>s+i.qty,0);
   const activeMine=mine.filter(o=>!["selesai","batal"].includes(o.status));
+  const CATS=cats(); if (!CATS.includes(UI.cat)) UI.cat=CATS[0]||"";
   const list=S.menu.filter(m=>m.cat===UI.cat);
   const body = `${head(t)}
     ${!S.net?`<div class="banner t-crit" style="margin:12px 14px 0">Koneksi terputus. Pesanan akan dikirim setelah internet kembali.</div>`:""}
     ${activeMine.slice(0,2).map(o=>`<button class="card mystrip" data-act="viewOrder" data-id="${esc(o.id)}"><span><b>Pesanan ${esc(o.code)}</b><br><span class="small">${stateOf(o).label}</span></span><span aria-hidden="true">›</span></button>`).join("")}
-    <nav class="cats" aria-label="Kategori">${CATS.map(c=>`<button class="chip" data-act="cat" data-v="${c}" aria-pressed="${UI.cat===c}">${c}</button>`).join("")}</nav>
+    <nav class="cats" aria-label="Kategori">${CATS.map(c=>`<button class="chip" data-act="cat" data-v="${esc(c)}" aria-pressed="${UI.cat===c}">${esc(c)}</button>`).join("")}</nav>
     <div class="mgrid">${list.length?list.map(m=>{ const q=UI.cart[m.id]||0; const so=m.available===false;
       return `<article class="card mc ${so?"so":""}"><div class="ph"><img src="${imgOf(m)}" alt="${esc(m.name)}" width="480" height="360">${so?`<span class="flag out">Habis</span>`:BEST.has(m.id)?`<span class="flag">Terlaris</span>`:""}</div>
       <div class="mb"><div class="nm">${esc(m.name)}</div><div class="ds">${esc(m.desc||"")}</div>
@@ -605,7 +708,7 @@ function orderScreen(o,t){
     ${(o.items||[]).map(i=>`<div class="line"><span>${i.qty}× ${esc(i.name)}</span><span class="num">${rp(i.price*i.qty)}</span></div>`).join("")}
     <div class="line small muted num"><span>Layanan + PB1</span><span>${rp((o.service||0)+(o.tax||0))}</span></div>
     <div class="line total num"><span>Total</span><span>${rp(o.total)}</span></div>
-    ${o.payRef?`<div class="small muted">Ref. pembayaran <span class="mono">${esc(o.payRef)}</span></div>`:""}</div>`;
+    ${o.payStatus==="paid"?`<div class="small muted">Dibayar ${esc(PAY_SHORT[o.payMethod]||o.payMethod)}${o.receiptNo?` · No. struk <span class="mono">${esc(o.receiptNo)}</span>`:""}</div>`:""}</div>`;
   if (o.status==="batal") return `<div class="cpad">${back}<div class="card cpad" style="text-align:center"><h2>Pesanan ${esc(o.code)} dibatalkan</h2><p class="muted small">${o.cancelledBy==="sistem"?"Pesanan tunai dibatalkan otomatis karena tidak dibayar dalam 30 menit. ":""}Tidak ada dana yang ditarik untuk pesanan yang belum dibayar.</p></div>${summary}</div>`;
   if (o.status==="menunggu_bayar"){
     if (o.payMethod==="tunai") return `<div class="cpad">${back}<div class="card paybox"><span class="small muted">Tunjukkan kode ini ke kasir</span><div class="amount" style="font-size:44px">${esc(o.code)}</div><div class="amount num" style="font-size:24px">${rp(o.total)}</div><p class="small muted">Pesanan masuk ke dapur setelah kasir menerima pembayaran. Bayar dalam 30 menit.</p></div>${summary}<button class="btn danger" data-act="custCancel" data-id="${esc(o.id)}">Batalkan pesanan</button></div>`;
@@ -648,7 +751,12 @@ function render(){
   else if (S.mode==="staff") {
     if (!S.staffChecked) app.innerHTML=`<main class="login-wrap"><p class="muted">Memuat…</p></main>`;
     else if (!S.staff) { if(!document.getElementById("loginForm")) app.innerHTML=renderLogin(); return; }
-    else { const v={kasir:renderKasir,dapur:renderDapur,meja:renderMeja,menu:renderMenu}[UI.view]||renderKasir; app.innerHTML=staffTop()+`<main class="staff">${v()}</main>`; }
+    else {
+      const v={kasir:renderKasir,pesanan:renderPesanan,dapur:renderDapur,meja:renderMeja,menu:renderMenu}[UI.view]||renderKasir;
+      const keep=[...app.querySelectorAll(".pitems")].map(el=>el.scrollTop);   // daftar item di keranjang kasir punya scroll sendiri
+      app.innerHTML=staffTop()+`<main class="staff${UI.view==="kasir"?" wide":""}">${v()}</main>`;
+      app.querySelectorAll(".pitems").forEach((el,i)=>{ if(keep[i]) el.scrollTop=keep[i]; });
+    }
   }
   else app.innerHTML=renderLanding();
   if (fid){ const el=document.getElementById(fid); if(el && el!==document.activeElement){ el.focus({preventScroll:true}); try{ if(ss!=null) el.setSelectionRange(ss,se); }catch(e){} } }
@@ -657,12 +765,75 @@ function render(){
 function renderModal(){
   const box=document.getElementById("modal"); const m=UI.modal;
   if (!m){ box.innerHTML=""; return; }
-  box.innerHTML=`<div class="modal-bg" data-act="closeModal" data-self="1"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="mT">
-    <div class="row"><h2 id="mT" class="grow">Kartu ${esc(m.t.name)}</h2><button class="btn ghost" data-act="closeModal">Tutup</button></div>
+  const wrap=(title,inner)=>`<div class="modal-bg" data-act="closeModal" data-self="1"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="mT">
+    <div class="row"><h2 id="mT" class="grow">${title}</h2><button class="btn ghost" data-act="closeModal" ${UI.busy?"disabled":""}>Tutup</button></div>${inner}</div></div>`;
+  if (m.kind==="pay") { box.innerHTML=wrap(m.src==="order"?`Terima pembayaran ${esc(m.code)}`:"Pembayaran", payBody(m)); updatePay(); const t=document.getElementById("tendered"); if(t && !UI.busy){ t.focus(); t.setSelectionRange(t.value.length,t.value.length); } return; }
+  if (m.kind==="receipt") { box.innerHTML=wrap(m.fresh?"Pembayaran berhasil":"Struk "+esc(m.order.code), receiptBody(m)); return; }
+  box.innerHTML=wrap(`Kartu ${esc(m.t.name)}`, `
     <img src="${m.url}" alt="Pratinjau kartu meja ${esc(m.t.name)}">
     <p class="small muted">Ukuran A6 (10,5 × 14,8 cm) pada 300 dpi.</p>
-    <button class="btn primary block" data-act="dlCard">Unduh PNG</button>
-  </div></div>`;
+    <button class="btn primary block" data-act="dlCard">Unduh PNG</button>`);
+}
+// Pecahan uang yang wajar di atas total, mis. total 57.750 → 60.000, 70.000, 100.000
+function cashSuggest(total){
+  const out=[];
+  for (const step of [5000,10000,20000,50000,100000]) { const v=Math.ceil(total/step)*step; if(v>total && !out.includes(v)) out.push(v); }
+  return out.sort((a,b)=>a-b).slice(0,4);
+}
+function payBody(m){
+  const meth=(v)=>`<button data-act="payMethod" data-v="${v}" aria-pressed="${m.method===v}" ${UI.busy?"disabled":""}>${PAY_SHORT[v]}</button>`;
+  return `<div class="paytotal"><span class="small muted">Total tagihan</span><div class="amount num">${rp(m.total)}</div></div>
+    <div class="seg seg4" role="group" aria-label="Metode pembayaran">${Object.keys(PAY_SHORT).map(meth).join("")}</div>
+    ${m.method==="tunai"?`
+      <label class="f" for="tendered">Uang diterima<input type="text" id="tendered" inputmode="numeric" autocomplete="off" class="bigin num" data-pay="tendered" value="${esc(m.tendered)}" placeholder="0" ${UI.busy?"disabled":""}></label>
+      <div class="chips"><button class="chip" data-act="payQuick" data-v="${m.total}">Uang pas</button>${cashSuggest(m.total).map(v=>`<button class="chip num" data-act="payQuick" data-v="${v}">${rp(v)}</button>`).join("")}</div>
+      <div class="change"><span>Kembalian</span><b class="num" id="changeOut">—</b></div>`
+    :`<label class="f" for="payRef"><span>No. referensi / approval <span class="muted" style="font-weight:500">(opsional)</span></span><input type="text" id="payRef" maxlength="40" autocomplete="off" data-pay="ref" value="${esc(m.ref)}" placeholder="${m.method==="kartu"?"kode approval di struk EDC":m.method==="transfer"?"nama bank / pengirim":"ID transaksi"}" ${UI.busy?"disabled":""}></label>
+      <p class="small muted">Pastikan dana sudah masuk${m.method==="kartu"?" (struk EDC keluar)":""} sebelum menekan tombol di bawah.</p>`}
+    <button class="btn primary block lg" id="payGo" data-act="payGo" ${UI.busy?"disabled":""}>${UI.busy?"Menyimpan…":"Selesaikan pembayaran"}</button>`;
+}
+// Hitung kembalian tanpa render ulang supaya kursor di input tidak lompat.
+function updatePay(){
+  const m=UI.modal; if(!m||m.kind!=="pay") return;
+  const btn=document.getElementById("payGo"), out=document.getElementById("changeOut");
+  if (m.method!=="tunai") { if(btn) btn.disabled=UI.busy; return; }
+  const t=digits(m.tendered), okPay=t!=null && t>=m.total;
+  if (out) { out.textContent = t==null ? "—" : okPay ? rp(t-m.total) : "Kurang "+rp(m.total-t); out.className="num"+(t!=null&&!okPay?" short":""); }
+  if (btn) btn.disabled = UI.busy || !okPay;
+}
+function receiptBody(m){
+  const o=m.order;
+  const chg = o.payMethod==="tunai" && o.change>0;
+  return `${m.fresh?`<div class="paydone">${chg?`<span class="small">Kembalian</span><div class="amount num">${rp(o.change)}</div>`:`<div class="amount num">${rp(o.total)}</div>`}<span class="small muted">${esc(PAY[o.payMethod]||o.payMethod)} · ${esc(o.code)} masuk ke dapur</span></div>`:""}
+    <div class="rprev">${receiptHtml(o)}</div>
+    <div class="row"><span class="small muted grow">Lebar kertas</span><div class="seg" role="group" aria-label="Lebar kertas">${["58","80"].map(w=>`<button data-act="paper" data-v="${w}" aria-pressed="${PAPER===w}">${w} mm</button>`).join("")}</div></div>
+    <div class="row" style="flex-wrap:nowrap"><button class="btn primary lg grow" data-act="printReceipt">Cetak struk</button><button class="btn lg grow" data-act="closeModal">${m.fresh?"Transaksi baru":"Tutup"}</button></div>`;
+}
+// Struk thermal. Dicetak lewat dialog print browser ke printer 58/80 mm.
+function receiptHtml(o){
+  const L=(a,b,cls)=>`<div class="rl${cls?" "+cls:""}"><span>${a}</span><span>${b}</span></div>`;
+  const where = o.orderType==="takeaway" ? "Bawa pulang" : esc(o.tableName);
+  return `<div class="receipt w${PAPER}">
+    <div class="rc rb">${esc(S.brand)}</div>
+    <div class="rhr"></div>
+    ${o.receiptNo?L("No.",esc(o.receiptNo)):""}
+    ${L("Waktu",esc(dateTime(o.paidAt||o.createdAt)))}
+    ${L("Pesanan",esc(o.code)+" · "+where)}
+    ${o.customerName?L("Nama",esc(o.customerName)):""}
+    <div class="rhr"></div>
+    ${(o.items||[]).map(i=>`<div class="ri">${esc(i.name)}</div>${L(`&nbsp;&nbsp;${i.qty} x ${num(i.price)}`,num(i.price*i.qty))}`).join("")}
+    <div class="rhr"></div>
+    ${L("Subtotal",num(o.subtotal))}
+    ${o.service?L("Layanan",num(o.service)):""}
+    ${o.tax?L("PB1",num(o.tax)):""}
+    ${L("TOTAL",num(o.total),"rb")}
+    ${o.payStatus==="paid"?L(esc(PAY_SHORT[o.payMethod]||o.payMethod),num(o.payMethod==="tunai"&&o.tendered?o.tendered:o.total)):""}
+    ${o.payMethod==="tunai"&&o.change?L("Kembalian",num(o.change)):""}
+    ${o.payMethod!=="tunai"&&o.payRef&&o.payRef.includes(" ")?L("Ref.",esc(o.payRef.slice(o.payRef.indexOf(" ")+1))):""}
+    ${o.note?`<div class="rhr"></div><div>Catatan: ${esc(o.note)}</div>`:""}
+    <div class="rhr"></div>
+    <div class="rc">Terima kasih</div>
+  </div>`;
 }
 function tick(){
   const el=document.getElementById("countdown"); if(!el) return;
@@ -672,7 +843,7 @@ function tick(){
   el.textContent=String(m).padStart(2,"0")+":"+String(s).padStart(2,"0");
 }
 setInterval(tick,1000);
-setInterval(()=>{ if(S.mode==="staff" && S.staff && (UI.view==="dapur"||UI.view==="kasir")) render(); },30000);
+setInterval(()=>{ if(S.mode==="staff" && S.staff && (UI.view==="dapur"||UI.view==="pesanan")) render(); },30000);
 
 /* ================== Events ================== */
 A.reload=()=>{ S.loading=true; S.error=""; render(); loadTable().then(()=>{ loadMine(); schedule(); }); };
@@ -682,7 +853,12 @@ document.addEventListener("click", e=>{
   if (el.tagName==="A") e.preventDefault();
   const f=A[el.dataset.act]; if(f) f(el.dataset, el, e);
 });
-document.addEventListener("input", e=>{ const b=e.target.dataset&&e.target.dataset.bind; if(b) UI[b]=e.target.value; });
+A.scrollCart=()=>{ const el=document.getElementById("posCart"); if(el) el.scrollIntoView({behavior:"smooth", block:"start"}); };
+document.addEventListener("input", e=>{
+  const ds=e.target.dataset||{};
+  if (ds.bind){ const [a,k]=ds.bind.split("."); if(k) UI[a][k]=e.target.value; else UI[a]=e.target.value; if(ds.live) render(); }
+  if (ds.pay && UI.modal && UI.modal.kind==="pay"){ UI.modal[ds.pay]=e.target.value; updatePay(); }
+});
 document.addEventListener("submit", async e=>{
   if (e.target.id!=="loginForm") return;
   e.preventDefault();
@@ -704,14 +880,17 @@ document.addEventListener("change", e=>{
     shrinkPhoto(f).then(d=>attempt(api("menuPhoto",{id, data:d}),"Foto menu diperbarui.")).then(()=>loadMenuAll(), err=>toast(err.message,"crit"));
   }
 });
-document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ if(UI.modal) A.closeModal(); else if(UI.sheet) A.closeSheet(); } });
+document.addEventListener("keydown", e=>{
+  if (e.key==="Escape"){ if(UI.modal) A.closeModal(); else if(UI.sheet) A.closeSheet(); }
+  if (e.key==="Enter" && e.target.dataset && e.target.dataset.pay){ e.preventDefault(); const b=document.getElementById("payGo"); if(b && !b.disabled) A.payGo(); }
+});
 
 /* ================== Start ================== */
 (function start(){
   const p=location.pathname.replace(/\/+$/,"");
   const m=p.match(/^\/m\/([A-Za-z0-9_-]{6,40})$/);
   if (m){ S.mode="customer"; UI.token=m[1]; render(); loadTable().then(()=>{ menuT=Date.now(); loadMine(); schedule(); }); return; }
-  if (p==="/staf"){ S.mode="staff"; UI.view=["kasir","dapur","meja","menu"].includes(location.hash.slice(1))?location.hash.slice(1):"kasir"; render();
+  if (p==="/staf"){ S.mode="staff"; UI.view=VIEWS.includes(location.hash.slice(1))?location.hash.slice(1):"kasir"; render();
     api("me").then(j=>{ S.staff=!!j.staff; }).catch(()=>{}).finally(()=>{ S.staffChecked=true; render(); if(S.staff) enterStaff(); }); return; }
   S.mode="landing"; render();
 })();
