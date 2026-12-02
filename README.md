@@ -32,8 +32,15 @@ Angka dashboard "bulan ini" mulai dari nol tiap tanggal 1; data bulan lalu **tid
 | `vercel.json` | Rewrite `/m/:token` & `/staf`, header keamanan + CSP |
 | `dev/server.mjs` | Server lokal yang meniru Vercel |
 | `dev/apitest.mjs` | 49 tes API, keamanan & laporan |
+| `dev/cek-database.sql` | Query SQL siap pakai untuk mengecek isi database |
 
 Tabel database dibuat otomatis saat request pertama (`migrate()` di `api/index.js`), termasuk 15 menu contoh dan 8 meja.
+
+## Cek isi database (SQL)
+
+1. Klaim database Neon ke akunmu (link klaim dari neon.new), lalu buka **Neon Console → project → SQL Editor**.
+2. Buka `dev/cek-database.sql`, tempel satu blok query, lalu **Run**. Isinya 11 query: omzet bulan ini & hari ini (sama dengan dashboard), pesanan per status, 30 pesanan terakhir, siapa yang memesan (untuk angka yang "naik sendiri"), cek nomor nota bolong/ganda, cek integritas total, log audit, menu terlaris, link QR per meja, dan menu yang habis.
+3. Untuk aplikasi desktop (DBeaver, TablePlus, pgAdmin): ambil *connection string* dari Neon Console → Connect. Nilai `DATABASE_URL` di Vercel bertipe *sensitive* sehingga tidak bisa dilihat lagi di sana.
 
 ## Environment variables (Vercel → Settings → Environment Variables)
 

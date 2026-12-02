@@ -85,21 +85,27 @@ async function api(op, data){
 async function attempt(p, okMsg){ try { const v=await p; if(okMsg) toast(okMsg); return v; } catch(e) { toast(e.message,"crit"); return null; } }
 
 /* ================== Loaders & polling ================== */
+// Polling hanya menggambar ulang kalau isinya berubah, supaya tampilan tidak "loncat".
+const seen={};
+function changed(key, data){ const k=JSON.stringify(data); if(seen[key]===k) return false; seen[key]=k; return true; }
 async function loadTable(){
-  try { const j=await api("table",{token:UI.token}); S.table=j.table; S.menu=j.menu; S.brand=j.brand; S.demoPay=j.demoPay; S.error=""; if(!S.demoPay) UI.pay="tunai"; }
-  catch(e) { if(e.status===404) S.error="notfound"; else if(!S.table) S.error=e.message; }
-  S.loading=false; render();
+  const wasLoading=S.loading; let dirty=false;
+  try { const j=await api("table",{token:UI.token}); dirty=changed("table",[j.table,j.menu,j.brand,j.demoPay]);
+    S.table=j.table; S.menu=j.menu; S.brand=j.brand; S.demoPay=j.demoPay; if(S.error){ S.error=""; dirty=true; } if(!S.demoPay) UI.pay="tunai"; }
+  catch(e) { if(e.status===404) S.error="notfound"; else if(!S.table) S.error=e.message; dirty=true; }
+  S.loading=false; if(dirty||wasLoading) render();
 }
-async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); S.orders=j.orders; render(); } catch(e) {} }
-async function loadBoard(){ try { const j=await api("board"); S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.month=j.month||null; S.loading=false; render(); } catch(e) {} }
+async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); if(!changed("mine",j.orders)) return; S.orders=j.orders; render(); } catch(e) {} }
+async function loadBoard(){ try { const j=await api("board"); const wasLoading=S.loading; if(!changed("board",[j.orders,j.calls,j.brand,j.demoPay,j.month]) && !wasLoading) return;
+  S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.month=j.month||null; S.loading=false; render(); } catch(e) {} }
 async function loadReport(m, download){
   UI.repMonth=m||UI.repMonth||nowMonth(); S.reportLoading=true; render();
   try { const j=await api("report",{month:UI.repMonth, download:!!download}); S.report=j; return j; }
   catch(e) { toast(e.message,"crit"); return null; }
   finally { S.reportLoading=false; render(); }
 }
-async function loadMenuAll(){ try { const j=await api("menuAll"); S.menu=j.menu; render(); } catch(e) {} }
-async function loadTables(){ try { const j=await api("tables"); S.tables=j.tables; render(); } catch(e) {} }
+async function loadMenuAll(){ try { const j=await api("menuAll"); if(!changed("menuAll",j.menu)) return; S.menu=j.menu; render(); } catch(e) {} }
+async function loadTables(){ try { const j=await api("tables"); if(!changed("tables",j.tables)) return; S.tables=j.tables; render(); } catch(e) {} }
 
 let pollT=null, menuT=0;
 function stopPoll(){ clearTimeout(pollT); pollT=null; }
@@ -331,7 +337,7 @@ function cartItems(){
 }
 const A = {
   nav(d){ go(d.v); },
-  cat(d){ UI.cat=d.v; render(); },
+  cat(d){ UI.cat=d.v; const p=document.querySelector(".phone"); render(); const c=document.querySelector(".cats"); if(c && p && p.scrollTop>c.offsetTop) p.scrollTop=c.offsetTop; },
   inc(d){ const m=menuById(d.id); if(!m||m.available===false) return; UI.cart[d.id]=Math.min(MAX_QTY,(UI.cart[d.id]||0)+1); render(); },
   dec(d){ UI.cart[d.id]=Math.max(0,(UI.cart[d.id]||0)-1); render(); },
   sheet(){ UI.sheet=true; UI.sheetAnim=true; render(); UI.sheetAnim=false; },
@@ -344,7 +350,7 @@ const A = {
     try {
       const j=await api("order",{token:UI.token, session:SID, idem:UI.idem, pay:UI.pay, name:UI.custName, note:UI.note, items:items.map(i=>({menuId:i.menuId, qty:i.qty}))});
       UI.idem=null; UI.cart={}; UI.note=""; UI.sheet=false;
-      S.orders=[j.order, ...S.orders.filter(o=>o.id!==j.order.id)]; UI.activeOrderId=j.order.id;
+      S.orders=[j.order, ...S.orders.filter(o=>o.id!==j.order.id)]; UI.activeOrderId=j.order.id; toTop();
     } catch(e) {
       if (!e.net) UI.idem=null;
       if (e.data && e.data.orderId){ UI.sheet=false; UI.activeOrderId=e.data.orderId; await loadMine(); }
@@ -355,8 +361,8 @@ const A = {
   async simPaid(d){ if(await attempt(api("simpay",{session:SID,id:d.id}),"Pembayaran diterima. Pesanan masuk ke dapur.")) await loadMine(); },
   async renewQr(d){ if(await attempt(api("renew",{session:SID,id:d.id}))) await loadMine(); },
   async custCancel(d){ if(await attempt(api("cancel",{session:SID,id:d.id}),"Pesanan dibatalkan.")){ await loadMine(); } },
-  viewOrder(d){ UI.activeOrderId=d.id; render(); window.scrollTo(0,0); },
-  backMenu(){ UI.activeOrderId=null; render(); },
+  viewOrder(d){ UI.activeOrderId=d.id; toTop(); render(); },
+  backMenu(){ UI.activeOrderId=null; toTop(); render(); },
   async callWaiter(){
     if (Date.now()-UI.lastCall<60000) return toast("Pelayan sudah dipanggil. Tunggu sebentar ya.");
     if (await attempt(api("call",{token:UI.token, session:SID}))) { UI.lastCall=Date.now(); toast("Pelayan sedang menuju "+(S.table?S.table.name:"mejamu")+"."); }
@@ -442,7 +448,7 @@ async function cardBlob(t){
 /* ================== Routing ================== */
 function go(h){ applyHash(h); try { if(location.hash.slice(1)!==h) history.replaceState(null,"","#"+h); } catch(e) {} }
 const VIEWS=["kasir","dapur","meja","menu","laporan"];
-function applyHash(h){ UI.view=VIEWS.includes(h)?h:"kasir"; window.scrollTo(0,0); render(); if(UI.view==="laporan" && S.staff && !S.reportLoading && (!S.report || S.report.month!==(UI.repMonth||nowMonth()))) loadReport(); }
+function applyHash(h){ UI.view=VIEWS.includes(h)?h:"kasir"; toTop(); render(); if(UI.view==="laporan" && S.staff && !S.reportLoading && (!S.report || S.report.month!==(UI.repMonth||nowMonth()))) loadReport(); }
 window.addEventListener("hashchange", ()=>{ if(S.mode==="staff") applyHash(location.hash.slice(1)); });
 
 /* ================== Render: staff ================== */
@@ -776,7 +782,13 @@ function renderLanding(){
 }
 
 /* ================== Render root ================== */
+const SCROLLERS=[".phone",".sheet",".scroll-x",".cats",".modal"];
+let keepScroll=true;
+function toTop(){ keepScroll=false; }
+function saveScroll(){ const m=[]; for(const sel of SCROLLERS) document.querySelectorAll(sel).forEach((el,i)=>{ if(el.scrollTop||el.scrollLeft) m.push([sel,i,el.scrollTop,el.scrollLeft]); }); return m; }
+function restoreScroll(m){ for(const [sel,i,t,l] of m){ const el=document.querySelectorAll(sel)[i]; if(el){ el.scrollTop=t; el.scrollLeft=l; } } }
 function render(){
+  const sc=keepScroll?saveScroll():[]; const wy=window.scrollY; const jump=!keepScroll; keepScroll=true;
   const ae=document.activeElement; const fid=ae&&ae.id; let ss=null,se=null;
   try { if(fid&&ae.selectionStart!=null){ ss=ae.selectionStart; se=ae.selectionEnd; } } catch(e) {}
   const app=document.getElementById("app");
@@ -788,6 +800,7 @@ function render(){
   }
   else app.innerHTML=renderLanding();
   if (fid){ const el=document.getElementById(fid); if(el && el!==document.activeElement){ el.focus({preventScroll:true}); try{ if(ss!=null) el.setSelectionRange(ss,se); }catch(e){} } }
+  if (jump) window.scrollTo(0,0); else { restoreScroll(sc); if(window.scrollY!==wy) window.scrollTo(0,wy); }
   tick();
 }
 function renderModal(){
