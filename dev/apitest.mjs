@@ -45,3 +45,29 @@ let blocked=false; for(let i=0;i<9;i++){ const s='rl'+i+'xxxxxxxxxxxxxxxxxxxx'; 
 cookie=''; let lim=false; for(let i=0;i<7;i++){ r=await call('login',{password:'x'+i+'zzzzzzz'},'7.7.7.7'); if(r.s===429) lim=true; } ok(lim,'login dikunci setelah 5 kali salah');
 r=await call('nonexistent'); ok(r.s===404,'operasi asing ditolak');
 r=await call('__proto__'); ok(r.s===404,'__proto__ ditolak');
+
+// ---------- laporan bulanan ----------
+const PW = process.env.STAFF_PASSWORD || 'uji-coba-123';
+cookie=''; r=await call('report',{month:'2026-01'},'5.5.5.5'); ok(r.s===401,'laporan tanpa login ditolak');
+r=await call('login',{password:PW},'5.5.5.5'); ok(r.s===200,'login lagi untuk tes laporan');
+const ym=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Jakarta',year:'numeric',month:'2-digit'}).format(new Date());
+r=await call('report',{month:'2026-13'},'5.5.5.5'); ok(r.s===400,'bulan tidak valid ditolak');
+const tbls=(await call('tables',{},'5.5.5.5')).j.tables;
+// 6 pesanan bersamaan dari 6 perangkat berbeda -> nomor nota harus unik & berurutan
+await Promise.all(tbls.slice(0,6).map((tb,i)=>call('order',{token:tb.token,session:'par'+i+'xxxxxxxxxxxxxxxxxxx',idem:'paridem000'+i,pay:'tunai',items:[{menuId:'m02',qty:1}]},'6.6.6.'+i)));
+await call('menuUpdate',{id:'m02',price:23000},'5.5.5.5');
+r=await call('report',{month:ym},'5.5.5.5');
+const inv=r.j.orders.map(o=>o.invoice);
+const seqs=inv.map(x=>Number(x.split('/').pop()));
+ok(r.s===200 && r.j.orders.length>=8,'laporan bulan ini berisi '+r.j.orders.length+' transaksi');
+ok(new Set(inv).size===inv.length,'nomor nota unik (termasuk 6 pesanan bersamaan)');
+ok(seqs.every((n,i)=>n===i+1),'nomor nota berurutan tanpa lompat: '+inv[0]+' … '+inv.at(-1));
+ok(/^[0-9a-f]{64}$/.test(r.j.checksum),'kode verifikasi SHA-256 ada');
+ok(r.j.months.includes(ym),'daftar bulan berisi bulan ini');
+const acts=new Set(r.j.audit.map(a=>a.action));
+ok(['login','terima_tunai','bayar_qris_simulasi','status_selesai','ubah_harga','ganti_qr'].every(a=>acts.has(a)),'log audit mencatat login, bayar, status, harga, ganti QR');
+const r2=await call('report',{month:ym},'5.5.5.5'); ok(r2.j.checksum===r.j.checksum,'kode verifikasi stabil kalau data tidak berubah');
+r=await call('report',{month:ym,download:true},'5.5.5.5'); r=await call('report',{month:ym},'5.5.5.5');
+ok(r.j.audit.some(a=>a.action==='unduh_laporan'),'unduhan laporan tercatat di log audit');
+r=await call('report',{month:'2020-01'},'5.5.5.5'); ok(r.s===200 && r.j.orders.length===0,'bulan kosong tetap bisa dibuka');
+r=await call('board',{},'5.5.5.5'); ok(r.j.month && r.j.month.key===ym && r.j.month.paid>=2 && r.j.month.omzet>0,'dashboard punya omzet bulan berjalan: Rp'+r.j.month.omzet);

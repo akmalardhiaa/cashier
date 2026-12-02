@@ -209,3 +209,8 @@ main.staff{max-width:1240px;margin:0 auto;padding:20px;display:grid;gap:18px}
 .login .brand{margin-bottom:4px}
 @media (prefers-reduced-motion:no-preference){.sheet{animation:none}.sheet.anim{animation:up .22s ease-out}}
 
+.bars{display:grid;gap:6px}
+.bar-row{display:grid;grid-template-columns:28px 1fr 110px;gap:10px;align-items:center}
+.bar{height:12px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:99px}
+.bar-row .num{text-align:right}

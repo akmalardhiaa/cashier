@@ -15,6 +15,13 @@ Staf memakai dashboard kasir, layar dapur, pengaturan QR meja, serta menu & stok
 3. Status pesanan: `menunggu_bayar → antri → diproses → siap → selesai` (atau `batal`).
 4. Dapur hanya melihat pesanan yang **sudah lunas**.
 5. Pesanan tunai yang tidak dibayar dalam 30 menit dibatalkan otomatis; QRIS dinamis berlaku 10 menit.
+6. Setiap pesanan mendapat nomor nota `INV/YYYY/MM/0001` yang berurutan dan mulai lagi dari 0001 tiap tanggal 1 (WIB).
+
+## Laporan bulanan (audit)
+
+Menu **Laporan** di `/staf`: pilih bulan → ringkasan omzet, PB1, service, pembatalan, omzet per hari, menu terlaris.
+Tombol **Unduh Excel** menghasilkan 6 sheet: Ringkasan, Transaksi, Item, Per Menu, Per Hari, Log Audit (plus kode verifikasi SHA-256).
+Angka dashboard "bulan ini" mulai dari nol tiap tanggal 1; data bulan lalu **tidak dihapus** dan tetap bisa diunduh. Setiap unduhan tercatat di log audit.
 
 ## Struktur
 
@@ -24,7 +31,7 @@ Staf memakai dashboard kasir, layar dapur, pengaturan QR meja, serta menu & stok
 | `api/index.js` | Satu Vercel Function untuk semua API (`POST /api` dengan `{op, ...}`) |
 | `vercel.json` | Rewrite `/m/:token` & `/staf`, header keamanan + CSP |
 | `dev/server.mjs` | Server lokal yang meniru Vercel |
-| `dev/apitest.mjs` | 36 tes API & keamanan |
+| `dev/apitest.mjs` | 49 tes API, keamanan & laporan |
 
 Tabel database dibuat otomatis saat request pertama (`migrate()` di `api/index.js`), termasuk 15 menu contoh dan 8 meja.
 
@@ -45,6 +52,7 @@ npm install
 DATABASE_URL=postgres://user:pass@localhost:5432/kedai STAFF_PASSWORD=uji-coba-123 DEMO_PAYMENTS=1 node dev/server.mjs
 # buka http://localhost:3000/staf
 # tes API (database kosong): STAFF_PASSWORD=uji-coba-123 node dev/apitest.mjs
+# catatan: vercel.json menaruh function di iad1 (dekat database Neon us-east-2)
 ```
 
 ## Keamanan yang sudah diterapkan
@@ -62,5 +70,5 @@ DATABASE_URL=postgres://user:pass@localhost:5432/kedai STAFF_PASSWORD=uji-coba-1
 
 - Integrasi payment gateway sungguhan (Midtrans/Xendit) + webhook bertanda tangan.
 - Akun per staf & peran (kasir/dapur/owner), PIN supervisor untuk void.
-- Laporan & ekspor Excel, struk thermal, shift kas, multi-outlet.
+- Struk thermal, shift kas, multi-outlet.
 - Realtime memakai polling 3–4 detik; untuk banyak outlet pertimbangkan WebSocket.

@@ -8,11 +8,13 @@ const BEST = new Set(["m03","m07","m10"]);
 /* ================== State ================== */
 const S = {
   mode:"", loading:true, error:"", net:true, brand:"Kedai Rindang", demoPay:true,
-  table:null, menu:[], orders:[], calls:[], tables:[], staff:false, staffChecked:false
+  table:null, menu:[], orders:[], calls:[], tables:[], staff:false, staffChecked:false,
+  month:null, report:null, reportLoading:false
 };
 const UI = {
   view:"kasir", token:null, cat:"Kopi", cart:{}, sheet:false, custName:"", note:"", pay:"qris",
-  filter:"aktif", open:{}, activeOrderId:null, lastCall:0, confirm:null, modal:null, busy:false, idem:null, brandDraft:null
+  filter:"aktif", open:{}, activeOrderId:null, lastCall:0, confirm:null, modal:null, busy:false, idem:null, brandDraft:null,
+  repMonth:null
 };
 
 /* ================== Util ================== */
@@ -48,6 +50,14 @@ function toast(msg, tone){
   const el=document.createElement("div"); el.className="toast"+(tone?" "+tone:""); el.textContent=msg;
   document.getElementById("toast").appendChild(el); setTimeout(()=>el.remove(), 4000);
 }
+const TZ="Asia/Jakarta";
+const fmtYM=new Intl.DateTimeFormat("sv-SE",{timeZone:TZ,year:"numeric",month:"2-digit"});
+const fmtDT=new Intl.DateTimeFormat("sv-SE",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+const fmtD=new Intl.DateTimeFormat("sv-SE",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit"});
+function nowMonth(){ return fmtYM.format(new Date()); }
+function dt(ts){ return ts ? fmtDT.format(new Date(ts)) : ""; }
+function dOnly(ts){ return ts ? fmtD.format(new Date(ts)) : ""; }
+function monthLabel(m){ try { return new Intl.DateTimeFormat("id-ID",{month:"long",year:"numeric",timeZone:"UTC"}).format(new Date(m+"-01T00:00:00Z")); } catch(e) { return m; } }
 function slug(s){ return String(s).toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,""); }
 function saveBlob(name, blob){
   const u=URL.createObjectURL(blob); const a=document.createElement("a"); a.href=u; a.download=name;
@@ -81,7 +91,13 @@ async function loadTable(){
   S.loading=false; render();
 }
 async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); S.orders=j.orders; render(); } catch(e) {} }
-async function loadBoard(){ try { const j=await api("board"); S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.loading=false; render(); } catch(e) {} }
+async function loadBoard(){ try { const j=await api("board"); S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.month=j.month||null; S.loading=false; render(); } catch(e) {} }
+async function loadReport(m, download){
+  UI.repMonth=m||UI.repMonth||nowMonth(); S.reportLoading=true; render();
+  try { const j=await api("report",{month:UI.repMonth, download:!!download}); S.report=j; return j; }
+  catch(e) { toast(e.message,"crit"); return null; }
+  finally { S.reportLoading=false; render(); }
+}
 async function loadMenuAll(){ try { const j=await api("menuAll"); S.menu=j.menu; render(); } catch(e) {} }
 async function loadTables(){ try { const j=await api("tables"); S.tables=j.tables; render(); } catch(e) {} }
 
@@ -101,6 +117,7 @@ async function enterStaff(){
   await loadBoard();
   await Promise.all([loadMenuAll(), loadTables()]);
   menuT=Date.now(); schedule();
+  if (UI.view==="laporan") loadReport();
 }
 
 /* ================== QR ================== */
@@ -371,6 +388,26 @@ const A = {
   },
   closeModal(){ if(UI.modal) URL.revokeObjectURL(UI.modal.url); UI.modal=null; renderModal(); },
   dlCard(){ const m=UI.modal; if(m) saveBlob("kartu-"+slug(m.t.name)+".png", m.blob); },
+  repMonth(d,el){ const m=el&&el.value; if(m) loadReport(m); },
+  async dlXlsx(){
+    UI.busy=true; render();
+    try {
+      const [r]=await Promise.all([loadReport(UI.repMonth,true), loadXlsxLib()]);
+      if(!r) return;
+      const blob=buildXlsx(r);
+      saveBlob("laporan-"+slug(r.brand)+"-"+r.month+".xlsx", blob);
+      toast("Laporan "+monthLabel(r.month)+" diunduh.");
+    } catch(e) { toast(e.message||"Gagal membuat file Excel.","crit"); }
+    finally { UI.busy=false; render(); }
+  },
+  async dlCsv(){
+    const r=await loadReport(UI.repMonth,true); if(!r) return;
+    const head=["No. Nota","Kode","Tanggal","Meja","Pelanggan","Metode","Status","Subtotal","Service","PB1","Total","Ref. Bayar","Dibayar","Dibatalkan oleh"];
+    const rows=r.orders.map(o=>[o.invoice,o.code,dt(o.createdAt),o.tableName,o.customerName,o.payMethod==="qris"?"QRIS":"Tunai",statusText(o),o.subtotal,o.service,o.tax,o.total,o.payRef,dt(o.paidAt),o.cancelledBy]);
+    const csv="\ufeff"+[head,...rows].map(r=>r.map(csvCell).join(";")).join("\r\n");
+    saveBlob("transaksi-"+slug(r.brand)+"-"+r.month+".csv", new Blob([csv],{type:"text/csv;charset=utf-8"}));
+    toast("CSV "+monthLabel(r.month)+" diunduh.");
+  },
   async dlAll(){
     if (typeof JSZip==="undefined") return toast("Pustaka ZIP gagal dimuat.","crit");
     UI.busy=true; render();
@@ -404,7 +441,8 @@ async function cardBlob(t){
 
 /* ================== Routing ================== */
 function go(h){ applyHash(h); try { if(location.hash.slice(1)!==h) history.replaceState(null,"","#"+h); } catch(e) {} }
-function applyHash(h){ UI.view=["kasir","dapur","meja","menu"].includes(h)?h:"kasir"; window.scrollTo(0,0); render(); }
+const VIEWS=["kasir","dapur","meja","menu","laporan"];
+function applyHash(h){ UI.view=VIEWS.includes(h)?h:"kasir"; window.scrollTo(0,0); render(); if(UI.view==="laporan" && S.staff && !S.reportLoading && (!S.report || S.report.month!==(UI.repMonth||nowMonth()))) loadReport(); }
 window.addEventListener("hashchange", ()=>{ if(S.mode==="staff") applyHash(location.hash.slice(1)); });
 
 /* ================== Render: staff ================== */
@@ -418,7 +456,7 @@ function staffTop(){
   const tab=(v,l,b,cls)=>`<button class="tab" data-act="nav" data-v="${v}" ${UI.view===v?'aria-current="page"':""}>${l}${b?`<span class="badge ${cls||""}">${b}</span>`:""}</button>`;
   return `<header class="top"><div class="top-in">
     <div class="brand"><b>${esc(S.brand)}</b><span>Dashboard staf</span></div>
-    <nav class="tabs" aria-label="Halaman staf">${tab("kasir","Kasir",unpaid+S.calls.length)}${tab("dapur","Dapur",kitchen,"info")}${tab("meja","QR Meja")}${tab("menu","Menu & stok")}</nav>
+    <nav class="tabs" aria-label="Halaman staf">${tab("kasir","Kasir",unpaid+S.calls.length)}${tab("dapur","Dapur",kitchen,"info")}${tab("meja","QR Meja")}${tab("menu","Menu & stok")}${tab("laporan","Laporan")}</nav>
     <div class="grow"></div>${netPill()}<button class="btn" data-act="logout">Keluar</button>
   </div></header>`;
 }
@@ -441,7 +479,7 @@ function renderKasir(){
   return `
   <section class="tiles" aria-label="Ringkasan hari ini">
     <div class="card tile"><span class="k">Omzet dibayar hari ini</span><span class="v num">${rp(omzet)}</span><span class="s num">QRIS ${rp(qris)} · Tunai ${rp(omzet-qris)}</span></div>
-    <div class="card tile"><span class="k">Pesanan hari ini</span><span class="v num">${today.length}</span><span class="s num">Rata-rata ${rp(paid.length?omzet/paid.length:0)} per nota</span></div>
+    <div class="card tile"><span class="k">Omzet ${S.month?esc(monthLabel(S.month.key)):"bulan ini"}</span><span class="v num">${rp(S.month?S.month.omzet:0)}</span><span class="s num">${S.month?S.month.paid:0} nota lunas · mulai dari nol tiap tanggal 1</span></div>
     <div class="card tile"><span class="k">Menunggu bayar</span><span class="v num" style="color:${unpaid.length?"var(--warn)":"inherit"}">${unpaid.length}</span><span class="s">Belum masuk dapur</span></div>
     <div class="card tile"><span class="k">Di dapur / siap antar</span><span class="v num">${inK.length}</span><span class="s">${inK.filter(o=>o.status==="siap").length} siap diantar</span></div>
   </section>
@@ -462,7 +500,7 @@ function orderRow(o){
   if (o.status==="siap") acts+=`<button class="btn primary" data-act="status" data-v="selesai" data-id="${esc(o.id)}">Sudah diantar</button>`;
   return `<article class="card order"><div class="stripe ${st.tone}"></div><div class="body">
     <div class="head">
-      <div><div class="code">${esc(o.code)}</div><div class="small muted">${esc(o.tableName)} · ${clock(o.createdAt)}</div></div>
+      <div><div class="code">${esc(o.code)}</div><div class="small muted">${esc(o.tableName)} · ${clock(o.createdAt)}</div>${o.invoice?`<div class="mono muted">${esc(o.invoice)}</div>`:""}</div>
       <button class="btn ghost" style="justify-content:flex-start;text-align:left;padding:4px 0" data-act="toggleOpen" data-id="${esc(o.id)}" aria-expanded="${!!open}">
         <span>${esc(o.customerName||"Tanpa nama")} · ${n} item<br><span class="small muted">${open?"Sembunyikan rincian":"Lihat rincian"}</span></span></button>
       <div style="text-align:right"><div class="num" style="font-weight:700">${rp(o.total)}</div><div class="small muted">${o.payMethod==="qris"?"QRIS":"Tunai"}</div></div>
@@ -549,6 +587,103 @@ function renderLogin(){
   </form></main>`;
 }
 
+/* ================== Laporan bulanan ================== */
+const STATUS_TXT={menunggu_bayar:"Menunggu bayar",antri:"Antri",diproses:"Diproses",siap:"Siap",selesai:"Selesai",batal:"Batal"};
+const ACTION_TXT={login:"Staf masuk",login_gagal:"Login gagal",terima_tunai:"Terima tunai",status_diproses:"Dapur mulai buat",status_siap:"Pesanan siap",status_selesai:"Pesanan diantar",status_batal:"Dibatalkan kasir",batal_pelanggan:"Dibatalkan pelanggan",batal_otomatis:"Batal otomatis (tunai >30 mnt)",bayar_qris_simulasi:"Bayar QRIS (simulasi)",ubah_harga:"Ubah harga",menu_habis:"Menu ditandai habis",menu_tersedia:"Menu tersedia lagi",ganti_foto:"Ganti foto menu",hapus_foto:"Hapus foto menu",tambah_meja:"Tambah meja",ganti_qr:"Ganti kode QR meja",ubah_nama:"Ubah nama kedai",unduh_laporan:"Unduh laporan"};
+function statusText(o){ return STATUS_TXT[o.status]||o.status; }
+function csvCell(v){ const t=String(v==null?"":v); return /[;"\r\n]/.test(t)?'"'+t.replace(/"/g,'""')+'"':t; }
+function summarize(r){
+  const paid=r.orders.filter(o=>o.payStatus==="paid" && o.status!=="batal");
+  const sum=(a,k)=>a.reduce((s,o)=>s+(o[k]||0),0);
+  const byDay=new Map(), byMenu=new Map();
+  for (const o of paid){
+    const d=dOnly(o.paidAt||o.createdAt); const x=byDay.get(d)||{n:0,total:0}; x.n++; x.total+=o.total; byDay.set(d,x);
+    for (const i of o.items){ const m=byMenu.get(i.name)||{qty:0,total:0}; m.qty+=i.qty; m.total+=i.qty*i.price; byMenu.set(i.name,m); }
+  }
+  return {
+    count:r.orders.length, paid:paid.length, cancelled:r.orders.filter(o=>o.status==="batal").length,
+    unpaid:r.orders.filter(o=>o.status==="menunggu_bayar").length,
+    omzet:sum(paid,"total"), subtotal:sum(paid,"subtotal"), service:sum(paid,"service"), tax:sum(paid,"tax"),
+    qris:sum(paid.filter(o=>o.payMethod==="qris"),"total"), tunai:sum(paid.filter(o=>o.payMethod==="tunai"),"total"),
+    days:[...byDay.entries()].sort((a,b)=>a[0]<b[0]?-1:1),
+    menus:[...byMenu.entries()].sort((a,b)=>b[1].total-a[1].total)
+  };
+}
+let xlsxP=null;
+function loadXlsxLib(){
+  if (window.XLSX) return Promise.resolve();
+  if (!xlsxP) xlsxP=new Promise((res,rej)=>{ const sc=document.createElement("script"); sc.src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"; sc.onload=()=>res(); sc.onerror=()=>{ xlsxP=null; rej(new Error("Pustaka Excel gagal dimuat. Coba unduh CSV.")); }; document.head.appendChild(sc); });
+  return xlsxP;
+}
+function sheet(aoa, widths, moneyCols){
+  const ws=XLSX.utils.aoa_to_sheet(aoa);
+  ws["!cols"]=widths.map(w=>({wch:w}));
+  const range=XLSX.utils.decode_range(ws["!ref"]||"A1");
+  for (let R=1; R<=range.e.r; R++) for (const C of (moneyCols||[])) { const c=ws[XLSX.utils.encode_cell({r:R,c:C})]; if(c && c.t==="n") c.z="#,##0"; }
+  return ws;
+}
+function buildXlsx(r){
+  const s=summarize(r), wb=XLSX.utils.book_new();
+  const meta=[
+    ["Laporan bulanan", r.brand],["Periode", monthLabel(r.month)+" ("+r.month+")"],["Zona waktu","WIB (Asia/Jakarta)"],
+    ["Dibuat pada", dt(r.generatedAt)],["Kode verifikasi (SHA-256)", r.checksum],[],
+    ["Ringkasan","Nilai (Rp) / jumlah"],
+    ["Omzet lunas", s.omzet],["  QRIS", s.qris],["  Tunai", s.tunai],["Subtotal menu", s.subtotal],["Service charge", s.service],["PB1 terkumpul", s.tax],
+    ["Transaksi lunas", s.paid],["Transaksi dibatalkan", s.cancelled],["Belum dibayar", s.unpaid],["Total transaksi tercatat", s.count],
+    ["Rata-rata per nota", s.paid?Math.round(s.omzet/s.paid):0],[],
+    ["Catatan","Nomor nota dimulai dari 0001 setiap tanggal 1. Data bulan sebelumnya tetap tersimpan."],
+    ["","Kode verifikasi dihitung dari seluruh transaksi bulan ini; file yang diubah akan menghasilkan kode berbeda jika dibuat ulang dari sistem."]
+  ];
+  const wsS=sheet(meta,[28,70],[]); for(let R=7;R<=17;R++){ const c=wsS[XLSX.utils.encode_cell({r:R,c:1})]; if(c&&c.t==="n") c.z="#,##0"; }
+  XLSX.utils.book_append_sheet(wb, wsS, "Ringkasan");
+  XLSX.utils.book_append_sheet(wb, sheet([["No. Nota","Kode","Tanggal","Meja","Pelanggan","Metode","Status","Subtotal","Service","PB1","Total","Ref. Bayar","Dibayar pada","Dibatalkan oleh","Catatan"],
+    ...r.orders.map(o=>[o.invoice,o.code,dt(o.createdAt),o.tableName,o.customerName,o.payMethod==="qris"?"QRIS":"Tunai",statusText(o),o.subtotal,o.service,o.tax,o.total,o.payRef,dt(o.paidAt),o.cancelledBy,o.note])],
+    [19,8,20,10,16,8,15,12,10,10,12,22,20,14,30],[7,8,9,10]), "Transaksi");
+  XLSX.utils.book_append_sheet(wb, sheet([["No. Nota","Status","Menu","Qty","Harga","Jumlah"],
+    ...r.orders.flatMap(o=>o.items.map(i=>[o.invoice,statusText(o),i.name,i.qty,i.price,i.qty*i.price]))],[19,15,24,6,12,12],[4,5]), "Item");
+  XLSX.utils.book_append_sheet(wb, sheet([["Menu","Qty terjual","Pendapatan"],...s.menus.map(([n,m])=>[n,m.qty,m.total])],[26,12,14],[2]), "Per Menu");
+  XLSX.utils.book_append_sheet(wb, sheet([["Tanggal","Transaksi lunas","Omzet"],...s.days.map(([d,x])=>[d,x.n,x.total])],[12,16,14],[2]), "Per Hari");
+  XLSX.utils.book_append_sheet(wb, sheet([["Waktu","Aktivitas","Referensi","Detail"],
+    ...r.audit.map(a=>[dt(a.at),ACTION_TXT[a.action]||a.action,a.entityId,a.detail?JSON.stringify(a.detail):""])],[20,26,38,50],[]), "Log Audit");
+  const out=XLSX.write(wb,{bookType:"xlsx",type:"array"});
+  return new Blob([out],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+}
+function renderLaporan(){
+  const m=UI.repMonth||nowMonth(); const r=S.report && S.report.month===m ? S.report : null;
+  const months=[...new Set([nowMonth(), ...((S.report&&S.report.months)||[]), m])].sort().reverse();
+  const head=`<div class="row"><h1 class="grow">Laporan bulanan</h1>
+    <label class="row small" for="repSel"><span class="muted">Periode</span>
+      <select id="repSel" style="width:auto" data-change="repMonth">${months.map(x=>`<option value="${esc(x)}" ${x===m?"selected":""}>${esc(monthLabel(x))}</option>`).join("")}</select></label>
+    <button class="btn" data-act="dlCsv" ${!r||UI.busy?"disabled":""}>Unduh CSV</button>
+    <button class="btn primary" data-act="dlXlsx" ${!r||UI.busy?"disabled":""}>${UI.busy?"Menyiapkan…":"Unduh Excel"}</button></div>`;
+  if (!r) return head+`<div class="empty">${S.reportLoading?"Memuat laporan…":"Pilih periode."}</div>`;
+  const s=summarize(r);
+  const tile=(k,v,sub)=>`<div class="card tile"><span class="k">${k}</span><span class="v num">${v}</span><span class="s num">${sub}</span></div>`;
+  const maxDay=Math.max(1,...s.days.map(([,x])=>x.total));
+  return head+`
+  <p class="small muted">Angka dashboard mulai dari nol setiap tanggal 1 dan nomor nota kembali ke 0001. Data bulan sebelumnya tidak dihapus, jadi bisa diunduh kapan saja untuk audit. Setiap unduhan tercatat di log audit.</p>
+  <section class="tiles">
+    ${tile("Omzet lunas",rp(s.omzet),"QRIS "+rp(s.qris)+" · Tunai "+rp(s.tunai))}
+    ${tile("Transaksi lunas",s.paid,"Rata-rata "+rp(s.paid?s.omzet/s.paid:0)+" per nota")}
+    ${tile("PB1 terkumpul",rp(s.tax),"Service charge "+rp(s.service))}
+    ${tile("Dibatalkan",s.cancelled,s.unpaid+" belum dibayar")}
+  </section>
+  <div class="split" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
+    <section class="card panel"><h2>Omzet per hari</h2>
+      ${s.days.length?`<div class="bars">${s.days.map(([d,x])=>`<div class="bar-row"><span class="mono">${esc(d.slice(8))}</span><span class="bar"><i style="width:${Math.max(2,Math.round(x.total/maxDay*100))}%"></i></span><span class="num small">${rp(x.total)}</span></div>`).join("")}</div>`:`<div class="empty">Belum ada transaksi lunas.</div>`}
+    </section>
+    <section class="card panel"><h2>Menu terlaris</h2>
+      ${s.menus.length?`<table class="mtable"><thead><tr><th>Menu</th><th>Qty</th><th>Pendapatan</th></tr></thead><tbody>${s.menus.slice(0,10).map(([n,x])=>`<tr><td>${esc(n)}</td><td class="num">${x.qty}</td><td class="num">${rp(x.total)}</td></tr>`).join("")}</tbody></table>`:`<div class="empty">Belum ada.</div>`}
+    </section>
+  </div>
+  <section class="card panel"><div class="row"><h2 class="grow">Transaksi ${esc(monthLabel(m))}</h2><span class="small muted">${r.orders.length} tercatat${r.orders.length>100?" · 100 terakhir ditampilkan, lengkap di file":""}</span></div>
+    <div class="scroll-x"><table class="mtable"><thead><tr><th>No. nota</th><th>Waktu</th><th>Meja</th><th>Metode</th><th>Status</th><th>Total</th></tr></thead><tbody>
+    ${r.orders.slice(-100).reverse().map(o=>`<tr><td class="mono">${esc(o.invoice)}</td><td class="small">${esc(dt(o.createdAt))}</td><td>${esc(o.tableName)}</td><td>${o.payMethod==="qris"?"QRIS":"Tunai"}</td><td>${esc(statusText(o))}</td><td class="num">${rp(o.total)}</td></tr>`).join("")||`<tr><td colspan="6" class="muted">Belum ada transaksi.</td></tr>`}
+    </tbody></table></div>
+    <p class="small muted">Kode verifikasi: <span class="mono" style="word-break:break-all">${esc(r.checksum)}</span></p>
+  </section>`;
+}
+
 /* ================== Render: customer ================== */
 function imgOf(m){ return (m && m.photoUrl) ? m.photoUrl : artUrl(kindOf(m||{})); }
 function renderCustomer(){
@@ -605,6 +740,7 @@ function orderScreen(o,t){
     ${(o.items||[]).map(i=>`<div class="line"><span>${i.qty}× ${esc(i.name)}</span><span class="num">${rp(i.price*i.qty)}</span></div>`).join("")}
     <div class="line small muted num"><span>Layanan + PB1</span><span>${rp((o.service||0)+(o.tax||0))}</span></div>
     <div class="line total num"><span>Total</span><span>${rp(o.total)}</span></div>
+    ${o.invoice?`<div class="small muted">No. nota <span class="mono">${esc(o.invoice)}</span></div>`:""}
     ${o.payRef?`<div class="small muted">Ref. pembayaran <span class="mono">${esc(o.payRef)}</span></div>`:""}</div>`;
   if (o.status==="batal") return `<div class="cpad">${back}<div class="card cpad" style="text-align:center"><h2>Pesanan ${esc(o.code)} dibatalkan</h2><p class="muted small">${o.cancelledBy==="sistem"?"Pesanan tunai dibatalkan otomatis karena tidak dibayar dalam 30 menit. ":""}Tidak ada dana yang ditarik untuk pesanan yang belum dibayar.</p></div>${summary}</div>`;
   if (o.status==="menunggu_bayar"){
@@ -648,7 +784,7 @@ function render(){
   else if (S.mode==="staff") {
     if (!S.staffChecked) app.innerHTML=`<main class="login-wrap"><p class="muted">Memuat…</p></main>`;
     else if (!S.staff) { if(!document.getElementById("loginForm")) app.innerHTML=renderLogin(); return; }
-    else { const v={kasir:renderKasir,dapur:renderDapur,meja:renderMeja,menu:renderMenu}[UI.view]||renderKasir; app.innerHTML=staffTop()+`<main class="staff">${v()}</main>`; }
+    else { const v={kasir:renderKasir,dapur:renderDapur,meja:renderMeja,menu:renderMenu,laporan:renderLaporan}[UI.view]||renderKasir; app.innerHTML=staffTop()+`<main class="staff">${v()}</main>`; }
   }
   else app.innerHTML=renderLanding();
   if (fid){ const el=document.getElementById(fid); if(el && el!==document.activeElement){ el.focus({preventScroll:true}); try{ if(ss!=null) el.setSelectionRange(ss,se); }catch(e){} } }
@@ -693,6 +829,7 @@ document.addEventListener("submit", async e=>{
 });
 document.addEventListener("change", e=>{
   const c=e.target.dataset&&e.target.dataset.change; if(!c) return;
+  if (c==="repMonth" && e.target.value) { loadReport(e.target.value); return; }
   if (c==="price"){
     const v=Math.round(Number(e.target.value));
     if (!(v>=1000 && v<=1000000)) { toast("Harga harus antara Rp1.000 dan Rp1.000.000.","crit"); render(); return; }
@@ -711,7 +848,7 @@ document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ if(UI.modal) A.c
   const p=location.pathname.replace(/\/+$/,"");
   const m=p.match(/^\/m\/([A-Za-z0-9_-]{6,40})$/);
   if (m){ S.mode="customer"; UI.token=m[1]; render(); loadTable().then(()=>{ menuT=Date.now(); loadMine(); schedule(); }); return; }
-  if (p==="/staf"){ S.mode="staff"; UI.view=["kasir","dapur","meja","menu"].includes(location.hash.slice(1))?location.hash.slice(1):"kasir"; render();
+  if (p==="/staf"){ S.mode="staff"; UI.view=VIEWS.includes(location.hash.slice(1))?location.hash.slice(1):"kasir"; render();
     api("me").then(j=>{ S.staff=!!j.staff; }).catch(()=>{}).finally(()=>{ S.staffChecked=true; render(); if(S.staff) enterStaff(); }); return; }
   S.mode="landing"; render();
 })();

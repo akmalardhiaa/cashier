@@ -11,6 +11,8 @@ const QR_TTL_MIN = 10;          // masa berlaku QRIS dinamis
 const CASH_TTL_MIN = 30;        // pesanan tunai belum dibayar dibatalkan otomatis
 const MAX_QTY = 20;
 const SESSION_HOURS = 12;
+const TZ = "Asia/Jakarta";     // batas hari & bulan untuk laporan
+const MONTH_NOW = `to_char(now() AT TIME ZONE '${TZ}', 'YYYY-MM')`;
 
 const DEFAULT_MENU = [
   ["m01","Espresso","Kopi",18000,"Satu shot, house blend Gayo–Toraja"],
@@ -96,7 +98,19 @@ async function migrate() {
         at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS login_attempts (
         ip_hash text PRIMARY KEY, fails integer NOT NULL DEFAULT 0, window_start timestamptz NOT NULL DEFAULT now());
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS month_key text;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS month_seq integer;
+      CREATE UNIQUE INDEX IF NOT EXISTS orders_month_seq ON orders (month_key, month_seq);
+      CREATE INDEX IF NOT EXISTS audit_at ON audit_log (at);
     `);
+    await c.query(`
+      WITH s AS (
+        SELECT id, to_char(created_at AT TIME ZONE '${TZ}', 'YYYY-MM') AS mk,
+               row_number() OVER (PARTITION BY to_char(created_at AT TIME ZONE '${TZ}', 'YYYY-MM') ORDER BY created_at, id) AS rn
+          FROM orders WHERE month_seq IS NULL)
+      UPDATE orders o SET month_key = s.mk,
+             month_seq = s.rn + coalesce((SELECT max(x.month_seq) FROM orders x WHERE x.month_key = s.mk), 0)
+        FROM s WHERE o.id = s.id`);
     const { rows: [m] } = await c.query("SELECT count(*)::int AS n FROM menu_items");
     if (m.n === 0) {
       let i = 0;
@@ -138,8 +152,8 @@ function menuOut(r) {
 }
 const MENU_SQL = "SELECT id,name,cat,price,descr,available,sort,photo_ver,(photo IS NOT NULL AND photo <> '') AS has_photo FROM menu_items ORDER BY sort, name";
 
-async function loadOrders(where, params, limit = 300) {
-  const { rows } = await q(`SELECT * FROM orders WHERE ${where} ORDER BY created_at DESC LIMIT ${limit}`, params);
+async function loadOrders(where, params, limit = 300, order = "created_at DESC") {
+  const { rows } = await q(`SELECT * FROM orders WHERE ${where} ORDER BY ${order} LIMIT ${limit}`, params);
   if (!rows.length) return [];
   const { rows: items } = await q("SELECT order_id, menu_id, name, price, qty FROM order_items WHERE order_id = ANY($1::uuid[]) ORDER BY id", [rows.map(r => r.id)]);
   const by = new Map(rows.map(r => [r.id, []]));
@@ -149,9 +163,12 @@ async function loadOrders(where, params, limit = 300) {
     customerName: r.customer_name || "", note: r.note || "",
     subtotal: r.subtotal, service: r.service, tax: r.tax, total: r.total,
     payMethod: r.pay_method, payStatus: r.pay_status, status: r.status, payRef: r.pay_ref || "",
-    cancelledBy: r.cancelled_by || "",
+    cancelledBy: r.cancelled_by || "", monthKey: r.month_key || "", invoice: invoiceNo(r),
     createdAt: ms(r.created_at), paidAt: ms(r.paid_at), expiresAt: ms(r.expires_at), items: by.get(r.id) || []
   }));
+}
+function invoiceNo(r) {
+  return r.month_key && r.month_seq ? `INV/${r.month_key.replace("-", "/")}/${String(r.month_seq).padStart(4, "0")}` : "";
 }
 async function tableByToken(tok) {
   need(RE_TOKEN, tok, "Kode QR tidak valid.");
@@ -247,12 +264,15 @@ const PUBLIC = {
         if (!x) code = cand;
       }
       code = code || prefix + "-" + crypto.randomInt(1000, 10000);
+      const { rows: [mk] } = await c.query(`SELECT ${MONTH_NOW} AS k`);
+      await c.query("SELECT pg_advisory_xact_lock(hashtext('kr-seq-' || $1))", [mk.k]);
+      const { rows: [sq] } = await c.query("SELECT coalesce(max(month_seq), 0) + 1 AS n FROM orders WHERE month_key = $1", [mk.k]);
       const { rows: [o] } = await c.query(
         `INSERT INTO orders (code, table_id, table_name, customer_name, note, subtotal, service, tax, total, pay_method,
-           device_session, idem, ip_hash, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $10='qris' THEN now() + interval '${QR_TTL_MIN} minutes' END)
+           device_session, idem, ip_hash, expires_at, month_key, month_seq)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $10='qris' THEN now() + interval '${QR_TTL_MIN} minutes' END, $14, $15)
          RETURNING id`,
-        [code, t.id, t.name, name || null, note || null, subtotal, service, tax, total, pay, session, idem, ip]);
+        [code, t.id, t.name, name || null, note || null, subtotal, service, tax, total, pay, session, idem, ip, mk.k, sq.n]);
       for (const i of items)
         await c.query("INSERT INTO order_items (order_id, menu_id, name, price, qty) VALUES ($1,$2,$3,$4,$5)", [o.id, i.id, i.name, i.price, i.qty]);
       return { orderId: o.id };
@@ -265,15 +285,16 @@ const PUBLIC = {
     return { orders: await loadOrders("device_session=$1 AND table_id=$2 AND created_at > now() - interval '24 hours'", [session, t.id], 20) };
   },
 
-  async cancel(b) {
+  async cancel(b, req) {
     const session = need(RE_SESSION, b.session, "Sesi tidak valid.");
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
-    const { rowCount } = await q("UPDATE orders SET status='batal', cancelled_by='pelanggan', updated_at=now() WHERE id=$1 AND device_session=$2 AND status='menunggu_bayar'", [id, session]);
-    if (!rowCount) throw fail(409, "Pesanan ini sudah dibayar atau sudah dibatalkan.");
+    const { rows: [o] } = await q("UPDATE orders SET status='batal', cancelled_by='pelanggan', updated_at=now() WHERE id=$1 AND device_session=$2 AND status='menunggu_bayar' RETURNING code, total", [id, session]);
+    if (!o) throw fail(409, "Pesanan ini sudah dibayar atau sudah dibatalkan.");
+    await audit(req, "batal_pelanggan", id, { code: o.code, total: o.total });
     return { ok: true };
   },
 
-  async simpay(b) {
+  async simpay(b, req) {
     if (!demoPay()) throw fail(403, "Simulasi pembayaran dimatikan.");
     const session = need(RE_SESSION, b.session, "Sesi tidak valid.");
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
@@ -282,6 +303,7 @@ const PUBLIC = {
         WHERE id=$1 AND device_session=$2 AND status='menunggu_bayar' AND pay_method='qris' AND expires_at > now()`,
       [id, session, "SIM-QRIS-" + token(6).toUpperCase()]);
     if (!rowCount) throw fail(409, "QR sudah kedaluwarsa atau pesanan sudah diproses.");
+    await audit(req, "bayar_qris_simulasi", id);
     return { ok: true };
   },
 
@@ -332,12 +354,19 @@ const PUBLIC = {
 /* ---------------- operasi staf ---------------- */
 const NEXT = { diproses: ["antri"], siap: ["diproses"], selesai: ["siap"], batal: ["menunggu_bayar"] };
 const STAFF = {
-  async board() {
-    await q(`UPDATE orders SET status='batal', cancelled_by='sistem', updated_at=now()
-              WHERE status='menunggu_bayar' AND pay_method='tunai' AND created_at < now() - interval '${CASH_TTL_MIN} minutes'`);
+  async board(b, req) {
+    const { rows: auto } = await q(`UPDATE orders SET status='batal', cancelled_by='sistem', updated_at=now()
+              WHERE status='menunggu_bayar' AND pay_method='tunai' AND created_at < now() - interval '${CASH_TTL_MIN} minutes'
+              RETURNING id, code, total`);
+    for (const a of auto) await audit(req, "batal_otomatis", a.id, { code: a.code, total: a.total });
     const orders = await loadOrders("created_at > now() - interval '24 hours' OR status IN ('antri','diproses','siap')", []);
+    const { rows: [mo] } = await q(`SELECT ${MONTH_NOW} AS month,
+        coalesce(sum(total) FILTER (WHERE pay_status='paid' AND status<>'batal'), 0)::bigint AS omzet,
+        count(*) FILTER (WHERE pay_status='paid' AND status<>'batal')::int AS paid
+      FROM orders WHERE month_key = ${MONTH_NOW}`);
     const { rows: calls } = await q("SELECT table_id, table_name, at FROM waiter_calls WHERE active ORDER BY at");
-    return { orders, calls: calls.map(c => ({ tableId: c.table_id, tableName: c.table_name, at: ms(c.at) })), brand: await brand(), demoPay: demoPay() };
+    return { orders, calls: calls.map(c => ({ tableId: c.table_id, tableName: c.table_name, at: ms(c.at) })), brand: await brand(), demoPay: demoPay(),
+      month: { key: mo.month, omzet: Number(mo.omzet), paid: mo.paid } };
   },
   async status(b, req) {
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
@@ -418,6 +447,23 @@ const STAFF = {
     if (!rowCount) throw fail(404, "Meja tidak ditemukan.");
     await audit(req, "ganti_qr", id);
     return { ok: true };
+  },
+  async report(b, req) {
+    const month = need(/^\d{4}-(0[1-9]|1[0-2])$/, b.month, "Bulan tidak valid.");
+    const orders = await loadOrders("month_key = $1", [month], 50000, "month_seq ASC");
+    const { rows: audits } = await q(
+      `SELECT action, entity_id, detail, at FROM audit_log
+        WHERE to_char(at AT TIME ZONE '${TZ}', 'YYYY-MM') = $1 ORDER BY at, id`, [month]);
+    const { rows: months } = await q(`SELECT DISTINCT month_key AS m FROM orders WHERE month_key IS NOT NULL
+                                      UNION SELECT ${MONTH_NOW} ORDER BY 1 DESC`);
+    const canon = orders.map(o => [o.invoice, o.id, o.status, o.payStatus, o.payMethod, o.total, o.paidAt || 0,
+      o.items.map(i => [i.menuId, i.qty, i.price])]);
+    const checksum = crypto.createHash("sha256").update(JSON.stringify(canon)).digest("hex");
+    if (b.download === true) await audit(req, "unduh_laporan", null, { bulan: month, transaksi: orders.length, checksum });
+    return {
+      month, brand: await brand(), generatedAt: Date.now(), checksum, months: months.map(r => r.m), orders,
+      audit: audits.map(a => ({ action: a.action, entityId: a.entity_id || "", detail: a.detail || null, at: ms(a.at) }))
+    };
   },
   async settingsSave(b, req) {
     const name = str(b.brand, 40, "Nama kedai");
