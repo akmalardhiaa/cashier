@@ -423,7 +423,7 @@ async function cardBlob(t){
   x.fillStyle="#ffffff"; x.fillRect(0,0,W,H);
   const hero=document.createElement("canvas"); hero.width=960; hero.height=400; drawHero(hero.getContext("2d"));
   x.drawImage(hero,0,0,W,W*400/960);
-  x.fillStyle="rgba(0,0,0,.28)"; x.fillRect(0,0,W*0.48,W*400/960);
+  const sh=x.createLinearGradient(0,0,W*0.62,0); sh.addColorStop(0,"rgba(0,0,0,.34)"); sh.addColorStop(1,"rgba(0,0,0,0)"); x.fillStyle=sh; x.fillRect(0,0,W*0.62,W*400/960);
   x.textAlign="left"; x.fillStyle="#ffffff";
   x.font='700 64px "Bricolage Grotesque", sans-serif'; x.fillText(S.brand||"Kedai", 56, 300);
   x.font='500 32px "Plus Jakarta Sans", sans-serif'; x.fillText("Pesan & bayar dari meja", 56, 350);
