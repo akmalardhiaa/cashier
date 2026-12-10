@@ -9,7 +9,10 @@ const ADDRESS = "Margonda Raya No.37, Depok";
 const HOURS = "Buka 11.00 – 03.00 WIB";
 const KIND_LABEL = {pool:"Pool", vip:"VIP", resto:"Cafe"};
 const CALL_LABEL = {pelayan:"memanggil pelayan", mulai:"ingin mulai main", perpanjang:"minta tambah waktu", bill:"minta bill / selesai main"};
-const STAFF_VIEWS = ["meja","kasir","dapur","laporan","tarif","qr","menu"];
+const STAFF_VIEWS = ["meja","kasir","dapur","laporan","tarif","qr","menu","akun"];
+// Halaman per peran. Server tetap memeriksa izin setiap aksi; ini hanya menyembunyikan yang tidak boleh.
+const ROLE_VIEWS = {pemilik:STAFF_VIEWS, kasir:["meja","kasir","dapur","tarif","menu"], dapur:["dapur","menu"]};
+const ROLE_LABEL = {pemilik:"Pemilik", kasir:"Kasir", dapur:"Dapur"};
 const DAYS = ["Min","Sen","Sel","Rab","Kam","Jum","Sab"];
 
 /* ================== State ================== */
@@ -17,13 +20,17 @@ const S = {
   mode:"", loading:true, error:"", net:true, brand:"Canon Billiard", demoPay:true,
   table:null, menu:[], orders:[], calls:[], tables:[], staff:false, staffChecked:false,
   play:null, playAt:0, packages:[], rates:null, bands:[],
-  floor:[], sessions:[], sessAt:0, today:null, tarif:null, report:null
+  floor:[], sessions:[], sessAt:0, today:null, tarif:null, report:null,
+  user:null, setup:false, local:false, publicUrl:"", users:[], log:[]
 };
 const UI = {
   view:"meja", token:null, cat:"", cart:{}, sheet:false, custName:"", note:"", pay:"", payTouched:false,
   filter:"aktif", floorKind:"semua", open:{}, activeOrderId:null, lastCall:{}, confirm:null, modal:null, busy:false, idem:null,
-  brandDraft:null, startName:"", cancelReason:"", repDate:"", warned:{}, seenCalls:null
+  brandDraft:null, startName:"", cancelReason:"", repDate:"", warned:{}, seenCalls:null,
+  newName:"", newUser:"", newRole:"kasir", newPw:""
 };
+function myViews(){ return ROLE_VIEWS[S.user && S.user.role] || []; }
+function isOwner(){ return !!S.user && S.user.role==="pemilik"; }
 
 /* ================== Util ================== */
 function rid(n){ const a="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"; const b=new Uint8Array(n); crypto.getRandomValues(b); let s=""; for(const x of b) s+=a[x%a.length]; return s; }
@@ -48,7 +55,7 @@ function calc(items){
   const tax=Math.round((subtotal+service)*TAX_RATE);
   return {subtotal, service, tax, total:subtotal+service+tax};
 }
-function qrText(t){ return location.origin + "/m/" + t.token; }
+function qrText(t){ return (S.publicUrl || location.origin) + "/m/" + t.token; }
 function isExpired(o){ return o.status==="menunggu_bayar" && o.payMethod==="qris" && o.expiresAt && Date.now()>o.expiresAt; }
 function payLabel(o){ return o.payMethod==="tab" ? (o.payStatus==="paid"?"Tagihan meja · lunas":"Tagihan meja") : o.payMethod==="qris" ? "QRIS" : "Tunai"; }
 function stateOf(o){
@@ -98,13 +105,13 @@ async function api(op, data){
     r = await fetch("/api", {method:"POST", headers:{"Content-Type":"application/json"}, credentials:"same-origin", body:JSON.stringify({op, ...(data||{})})});
   } catch(e) {
     if (S.net) { S.net=false; render(); }
-    throw Object.assign(new Error("Koneksi terputus. Periksa internet lalu coba lagi."), {net:true});
+    throw Object.assign(new Error("Koneksi ke server terputus. Periksa WiFi/internet lalu coba lagi."), {net:true});
   }
   if (!S.net) { S.net=true; render(); }
   let j={}; try { j=await r.json(); } catch(e) {}
   if (!r.ok) {
     const err=new Error(j.error || ("Gagal ("+r.status+")")); err.status=r.status; err.data=j;
-    if (j.code==="auth" && S.mode==="staff") { S.staff=false; stopPoll(); render(); }
+    if (j.code==="auth" && S.mode==="staff") { S.staff=false; S.user=null; stopPoll(); UI.modal=null; renderModal(); render(); }
     throw err;
   }
   return j;
@@ -112,10 +119,16 @@ async function api(op, data){
 async function attempt(p, okMsg){ try { const v=await p; if(okMsg) toast(okMsg); return v; } catch(e) { toast(e.message,"crit"); return null; } }
 
 /* ================== Loaders & polling ================== */
+// Polling tiap 3–4 detik tidak menggambar ulang layar kalau datanya sama, supaya scroll & ketikan tidak terganggu.
+const seen={};
+function changed(key, data){ const k=JSON.stringify(data); if(seen[key]===k) return false; seen[key]=k; return true; }
+const calm=p=>p?{...p, elapsedSec:undefined, tableCharge:undefined, total:undefined}:p;
+const calmSessions=a=>(a||[]).map(x=>({...x, elapsedSec:undefined}));
 function setPlay(p){ S.play=p||null; S.playAt=Date.now(); if(!UI.payTouched) UI.pay = isLive(S.play) ? "tab" : (S.demoPay ? "qris" : "tunai"); if(UI.pay==="tab" && !isLive(S.play)) UI.pay=S.demoPay?"qris":"tunai"; }
 async function loadTable(){
   try {
     const j=await api("table",{token:UI.token});
+    if (!changed("table",[j.table,j.menu,j.brand,j.demoPay,j.packages,j.rates,calm(j.play)]) && !S.loading) return;
     S.table=j.table; S.menu=j.menu; S.brand=j.brand; S.demoPay=j.demoPay; S.packages=j.packages||[]; S.rates=j.rates; S.bands=j.bands||[]; S.error="";
     if (!UI.cat || !cats().includes(UI.cat)) UI.cat=cats()[0]||"";
     if (!S.demoPay && UI.pay==="qris") UI.pay="tunai";
@@ -124,20 +137,23 @@ async function loadTable(){
   catch(e) { if(e.status===404) S.error="notfound"; else if(!S.table) S.error=e.message; }
   S.loading=false; render();
 }
-async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); S.orders=j.orders; setPlay(j.play); render(); } catch(e) {} }
+async function loadMine(){ if(!S.table) return; try { const j=await api("mine",{token:UI.token, session:SID}); if(!changed("mine",[j.orders,calm(j.play),j.play&&Math.floor(j.play.tableCharge/500)])) return; S.orders=j.orders; setPlay(j.play); render(); } catch(e) {} }
 async function loadBoard(){
   try {
     const j=await api("board");
+    if (!changed("board",[j.orders,j.calls,j.brand,j.demoPay,j.floor,calmSessions(j.sessions),j.today]) && !S.loading) return;
     S.orders=j.orders; S.calls=j.calls; S.brand=j.brand; S.demoPay=j.demoPay; S.floor=j.floor; S.sessions=j.sessions; S.today=j.today; S.sessAt=Date.now(); S.loading=false;
     notifyStaff(); render();
   } catch(e) {}
 }
-async function loadMenuAll(){ try { const j=await api("menuAll"); S.menu=j.menu; render(); } catch(e) {} }
-async function loadTables(){ try { const j=await api("tables"); S.tables=j.tables; render(); } catch(e) {} }
-async function loadTarif(){ try { S.tarif=await api("tarif"); render(); } catch(e) {} }
+async function loadMenuAll(){ try { const j=await api("menuAll"); if(!changed("menuAll",j.menu)) return; S.menu=j.menu; render(); } catch(e) {} }
+async function loadTables(){ if(!isOwner()) return; try { const j=await api("tables"); if(!changed("tables",j.tables)) return; S.tables=j.tables; render(); } catch(e) {} }
+async function loadUsers(){ if(!isOwner()) return; try { const [a,b]=await Promise.all([api("users"),api("auditLog")]); S.users=a.users; S.log=b.log; render(); } catch(e) { toast(e.message,"crit"); } }
+async function loadTarif(){ if(S.user && S.user.role==="dapur") return; try { S.tarif=await api("tarif"); render(); } catch(e) {} }
 async function loadReport(){ UI.repDate=UI.repDate||bizDate(); try { const j=await api("report",{date:UI.repDate}); S.report=j.report; render(); } catch(e) { toast(e.message,"crit"); } }
 // Peringatan untuk operator: panggilan baru dan paket yang hampir habis.
 function notifyStaff(){
+  if (S.user && S.user.role==="dapur") return;
   const keys=new Set(S.calls.map(c=>c.tableId+"|"+c.reason+"|"+c.at));
   if (UI.seenCalls) for (const c of S.calls) if (!UI.seenCalls.has(c.tableId+"|"+c.reason+"|"+c.at)) toast(c.tableName+" "+(CALL_LABEL[c.reason]||"memanggil"), "warn");
   UI.seenCalls=keys;
@@ -161,9 +177,11 @@ document.addEventListener("visibilitychange", ()=>{
   if (S.mode==="staff" && S.staff) loadBoard();
 });
 async function enterStaff(){
+  if (!myViews().includes(UI.view)) UI.view=myViews()[0]||"meja";
   await loadBoard();
   await Promise.all([loadMenuAll(), loadTables(), loadTarif()]);
   if (UI.view==="laporan") loadReport();
+  if (UI.view==="akun") loadUsers();
   menuT=Date.now(); schedule();
 }
 
@@ -424,7 +442,7 @@ const A = {
     try {
       const j=await api("order",{token:UI.token, session:SID, idem:UI.idem, pay:UI.pay, name:UI.custName, note:UI.note, items:items.map(i=>({menuId:i.menuId, qty:i.qty}))});
       UI.idem=null; UI.cart={}; UI.note=""; UI.sheet=false;
-      S.orders=[j.order, ...S.orders.filter(o=>o.id!==j.order.id)]; UI.activeOrderId=j.order.id;
+      S.orders=[j.order, ...S.orders.filter(o=>o.id!==j.order.id)]; UI.activeOrderId=j.order.id; toTop();
       if (j.order.payMethod==="tab") { toast("Pesanan masuk ke dapur dan ditambahkan ke tagihan meja."); loadMine(); }
     } catch(e) {
       if (!e.net) UI.idem=null;
@@ -436,19 +454,39 @@ const A = {
   async simPaid(d){ if(await attempt(api("simpay",{session:SID,id:d.id}),"Pembayaran diterima. Pesanan masuk ke dapur.")) await loadMine(); },
   async renewQr(d){ if(await attempt(api("renew",{session:SID,id:d.id}))) await loadMine(); },
   async custCancel(d){ if(await attempt(api("cancel",{session:SID,id:d.id}),"Pesanan dibatalkan.")){ await loadMine(); } },
-  viewOrder(d){ UI.activeOrderId=d.id; render(); window.scrollTo(0,0); },
-  backMenu(){ UI.activeOrderId=null; render(); },
+  viewOrder(d){ UI.activeOrderId=d.id; toTop(); render(); },
+  backMenu(){ UI.activeOrderId=null; toTop(); render(); },
   callWaiter(){ custCall("pelayan", "Pelayan sedang menuju "+(S.table?S.table.name:"mejamu")+"."); },
   callStart(){ custCall("mulai", "Operator sudah dipanggil untuk menyalakan meja."); },
   callExtend(){ custCall("perpanjang", "Permintaan tambah waktu dikirim ke operator."); },
   callBill(){ custCall("bill", "Operator akan menghentikan waktu dan menyiapkan bill."); },
   // staf
-  async logout(){ await attempt(api("logout")); S.staff=false; stopPoll(); render(); },
+  async logout(){ await attempt(api("logout")); S.staff=false; S.user=null; for(const k in seen) delete seen[k]; S.orders=[]; S.sessions=[]; S.today=null; stopPoll(); UI.modal=null; renderModal(); render(); },
+  // akun
+  reloadLog(){ loadUsers(); },
+  openPw(){ UI.modal={type:"pw"}; renderModal(); setTimeout(()=>{ const el=document.getElementById("pwOld"); if(el) el.focus(); },30); },
+  async doPw(){
+    const v=id=>(document.getElementById(id)||{}).value||"";
+    if (v("pwNew")!==v("pwNew2")) return toast("Ulangi password baru belum sama.","crit");
+    if (await attempt(api("passwordChange",{old:v("pwOld"), password:v("pwNew")}),"Password diganti. Perangkat lain yang memakai akun ini otomatis keluar.")){ UI.modal=null; renderModal(); }
+  },
+  openReset(d){ const u=S.users.find(x=>x.id===d.id); if(!u) return; UI.modal={type:"reset", u}; renderModal(); setTimeout(()=>{ const el=document.getElementById("rsPw"); if(el) el.focus(); },30); },
+  async doReset(){
+    const m=UI.modal; if(!m) return; const v=id=>(document.getElementById(id)||{}).value||"";
+    if (v("rsPw")!==v("rsPw2")) return toast("Ulangi password belum sama.","crit");
+    if (await attempt(api("userResetPassword",{id:m.u.id, password:v("rsPw")}),`Password ${m.u.name} diganti. Berikan langsung ke orangnya, jangan lewat grup chat.`)){ UI.modal=null; renderModal(); loadUsers(); }
+  },
+  async toggleUser(d){ const u=S.users.find(x=>x.id===d.id); if(!u) return; if(await attempt(api("userUpdate",{id:u.id, active:!u.active}), u.active?`${u.name} dinonaktifkan dan langsung keluar dari semua perangkat.`:`${u.name} aktif lagi.`)) loadUsers(); },
+  async addUser(){
+    const body={name:UI.newName, username:UI.newUser.trim().toLowerCase(), role:UI.newRole, password:UI.newPw};
+    if (await attempt(api("userAdd",body),`Akun ${body.username} dibuat.`)){ UI.newName=""; UI.newUser=""; UI.newPw=""; loadUsers(); }
+  },
   async doneCall(d){ if(await attempt(api("resolveCall",{id:d.id}))) loadBoard(); },
   filter(d){ UI.filter=d.v; render(); },
   floorKind(d){ UI.floorKind=d.v; render(); },
   toggleOpen(d){ UI.open[d.id]=!UI.open[d.id]; render(); },
   async cashPaid(d){ if(await attempt(api("cashpaid",{id:d.id}),"Pembayaran tunai dicatat. Pesanan masuk ke dapur.")) loadBoard(); },
+  async qrisPaid(d){ if(await attempt(api("cashpaid",{id:d.id, method:"qris"}),"Pembayaran QRIS dicatat. Pesanan masuk ke dapur.")) loadBoard(); },
   async status(d){ await attempt(api("status",{id:d.id,to:d.v})); loadBoard(); },
   askCancel(d){ UI.confirm={kind:"cancel", id:d.id}; render(); },
   askRotate(d){ UI.confirm={kind:"rotate", id:d.id}; render(); },
@@ -557,11 +595,12 @@ async function cardBlob(t){
 /* ================== Routing ================== */
 function go(h){ applyHash(h); try { if(location.hash.slice(1)!==h) history.replaceState(null,"","#"+h); } catch(e) {} }
 function applyHash(h){
-  UI.view=STAFF_VIEWS.includes(h)?h:"meja"; window.scrollTo(0,0); render();
+  const v=myViews(); UI.view=v.includes(h)?h:(v[0]||"meja"); toTop(); render();
   if (S.staff && UI.view==="laporan") loadReport();
   if (S.staff && UI.view==="tarif") loadTarif();
+  if (S.staff && UI.view==="akun") loadUsers();
 }
-window.addEventListener("hashchange", ()=>{ if(S.mode==="staff") applyHash(location.hash.slice(1)); });
+window.addEventListener("hashchange", ()=>{ if(S.mode==="staff" && S.staff) applyHash(location.hash.slice(1)); });
 
 /* ================== Render: staff ================== */
 function netPill(){ return S.net ? `<span class="pill t-ok">Tersambung</span>` : `<span class="pill t-crit">Offline</span>`; }
@@ -573,8 +612,10 @@ function staffTop(){
   const tab=(v,l,b,cls)=>`<button class="tab" data-act="nav" data-v="${v}" ${UI.view===v?'aria-current="page"':""}>${l}${b?`<span class="badge ${cls||""}">${b}</span>`:""}</button>`;
   return `<header class="top"><div class="top-in">
     ${lockup("sm")}
-    <nav class="tabs" aria-label="Halaman staf">${tab("meja","Meja billiard",hot+S.calls.length,"warn")}${tab("kasir","Kasir",unpaid+bills)}${tab("dapur","Dapur",kitchen,"info")}${tab("laporan","Laporan")}${tab("tarif","Tarif & paket")}${tab("qr","QR meja")}${tab("menu","Menu")}</nav>
-    <div class="grow"></div>${netPill()}<button class="btn" data-act="logout">Keluar</button>
+    <nav class="tabs" aria-label="Halaman staf">${[["meja","Meja billiard",hot+S.calls.length,"warn"],["kasir","Kasir",unpaid+bills],["dapur","Dapur",kitchen,"info"],["laporan","Laporan"],["tarif","Tarif & paket"],["qr","QR meja"],["menu","Menu"],["akun","Akun staf"]].filter(x=>myViews().includes(x[0])).map(x=>tab(...x)).join("")}</nav>
+    <div class="grow"></div>${netPill()}
+    <button class="btn who" data-act="openPw" title="Ganti password"><span>${esc(S.user?S.user.name:"")}</span><span class="pill t-muted">${esc(S.user?ROLE_LABEL[S.user.role]:"")}</span></button>
+    <button class="btn" data-act="logout">Keluar</button>
   </div></header>`;
 }
 function confirmBar(id, kind){
@@ -658,7 +699,7 @@ function orderRow(o){
   const n=(o.items||[]).reduce((s,i)=>s+i.qty,0);
   let acts="";
   if (o.status==="menunggu_bayar"){
-    if (o.payMethod==="tunai") acts+=`<button class="btn primary" data-act="cashPaid" data-id="${esc(o.id)}">Terima tunai ${rp(o.total)}</button>`;
+    if (o.payMethod==="tunai") acts+=`<button class="btn primary" data-act="cashPaid" data-id="${esc(o.id)}">Terima tunai ${rp(o.total)}</button><button class="btn" data-act="qrisPaid" data-id="${esc(o.id)}" title="Tekan setelah notifikasi dana masuk terlihat di HP/EDC kasir">Sudah bayar QRIS</button>`;
     acts+=`<button class="btn danger" data-act="askCancel" data-id="${esc(o.id)}">Batalkan</button>`;
   }
   if (o.status==="antri" && o.payStatus==="tab") acts+=`<button class="btn danger" data-act="askCancel" data-id="${esc(o.id)}">Batalkan</button>`;
@@ -686,7 +727,7 @@ function renderDapur(){
         return `<article class="card kcard"><div class="kh ${tone}"><div><div class="code">${esc(o.tableName)}</div><div class="small muted">${esc(o.code)} · ${esc(o.customerName||"Tanpa nama")}${o.payMethod==="tab"?" · tagihan meja":""}</div></div>
           <span class="pill ${tone?"t-"+tone:"t-ok"} num">${m} mnt</span></div>
           <div class="kb">${(o.items||[]).map(i=>`<div><span class="qty num">${i.qty}×</span> ${esc(i.name)}</div>`).join("")}${o.note?`<div class="note">${esc(o.note)}</div>`:""}</div>
-          <div class="kf"><button class="btn primary block" data-act="status" data-v="${next}" data-id="${esc(o.id)}">${label}</button></div></article>`;}).join("")
+          <div class="kf">${next==="selesai" && S.user && S.user.role==="dapur" ? `<div class="small muted" style="text-align:center">Menunggu diantar kasir/pelayan</div>` : `<button class="btn primary block" data-act="status" data-v="${next}" data-id="${esc(o.id)}">${label}</button>`}</div></article>`;}).join("")
       :`<div class="empty">Kosong</div>`}</section>`;
   };
   return `<div class="row"><h1 class="grow">Dapur & bar Canon Cafe</h1><span class="small muted">Muncul: pesanan lunas dan pesanan yang masuk tagihan meja. Kuning setelah 8 menit, merah setelah 15 menit.</span></div>
@@ -726,7 +767,8 @@ function renderTarif(){
   const T=S.tarif; if(!T) return `<div class="empty">Memuat tarif…</div>`;
   const R=T.rates;
   const opt=(vals,cur,fmt)=>vals.map(v=>`<option value="${v}" ${Number(cur)===v?"selected":""}>${fmt(v)}</option>`).join("");
-  const row=(k,l)=>`<tr><th scope="row">${l}</th>${[0,1,2].map(i=>`<td><input type="number" id="rate-${k}-${i}" min="1000" max="1000000" step="500" value="${Number(R[k][i])}" aria-label="Tarif ${l} ${T.bands[i][0]}"></td>`).join("")}</tr>`;
+  const ro=!isOwner(), dis=ro?"disabled":"";
+  const row=(k,l)=>`<tr><th scope="row">${l}</th>${[0,1,2].map(i=>`<td><input type="number" id="rate-${k}-${i}" min="1000" max="1000000" step="500" value="${Number(R[k][i])}" aria-label="Tarif ${l} ${T.bands[i][0]}" ${dis}></td>`).join("")}</tr>`;
   return `<div class="row"><h1 class="grow">Tarif & paket</h1></div>
   <div class="split">
   <section class="card panel"><h2>Tarif main loss (per jam)</h2>
@@ -734,11 +776,11 @@ function renderTarif(){
     <div class="scroll-x"><table class="mtable"><thead><tr><th></th>${T.bands.map(b=>`<th>${b[0]} ${hh(b[1])}–${hh(b[2])}</th>`).join("")}</tr></thead>
     <tbody>${row("pool","Meja pool")}${row("vip","VIP Room")}</tbody></table></div>
     <div class="row">
-      <label class="f">Pembulatan<select id="rate-block">${opt([1,5,10,15,30,60],R.block,v=>"per "+v+" menit")}</select></label>
-      <label class="f">Minimum main loss<select id="rate-min">${opt([0,15,30,60,120],R.minMin,v=>v?durText(v):"tanpa minimum")}</select></label>
-      <label class="f">Toleransi lewat paket<select id="rate-grace">${opt([0,2,5,10,15],R.grace,v=>v+" menit")}</select></label>
+      <label class="f">Pembulatan<select id="rate-block" ${dis}>${opt([1,5,10,15,30,60],R.block,v=>"per "+v+" menit")}</select></label>
+      <label class="f">Minimum main loss<select id="rate-min" ${dis}>${opt([0,15,30,60,120],R.minMin,v=>v?durText(v):"tanpa minimum")}</select></label>
+      <label class="f">Toleransi lewat paket<select id="rate-grace" ${dis}>${opt([0,2,5,10,15],R.grace,v=>v+" menit")}</select></label>
     </div>
-    <button class="btn primary" data-act="saveRates">Simpan tarif</button>
+    ${ro?`<p class="small muted">Hanya akun pemilik yang bisa mengubah tarif dan paket.</p>`:`<button class="btn primary" data-act="saveRates">Simpan tarif</button>`}
   </section>
   <aside class="card panel"><h2>Cara hitung</h2><ul class="small" style="margin:0;padding-left:18px;display:grid;gap:6px">
     <li><b>Paket</b>: harga tetap. Lewat waktu lebih dari toleransi → kelebihan dihitung tarif per jam, dibulatkan per ${R.block} menit.</li>
@@ -750,8 +792,8 @@ function renderTarif(){
   ${T.packages.map(p=>`<tr><td><b>${esc(p.name)}</b><div class="small muted">${esc(p.note)}</div></td>
     <td class="small">${p.days.length===7?"Setiap hari":esc(p.days.split("").map(d=>DAYS[d]).join(", "))}<br>Mulai ${hh(p.fromH)}–${hh(p.toH)} · ${KIND_LABEL[p.kind]||"Semua"}${p.availPool||p.availVip?`<br><span class="pill t-ok">Berlaku sekarang</span>`:""}</td>
     <td>${durText(p.minutes)}</td>
-    <td><input type="number" min="0" max="2000000" step="500" value="${p.price}" data-change="pkgPrice" data-id="${esc(p.id)}" aria-label="Harga ${esc(p.name)}"></td>
-    <td><button class="toggle ${p.active?"on":"off"}" data-act="togglePkg" data-id="${esc(p.id)}">${p.active?"Aktif":"Nonaktif"}</button></td></tr>`).join("")}
+    <td>${ro?`<span class="num">${rp(p.price)}</span>`:`<input type="number" min="0" max="2000000" step="500" value="${p.price}" data-change="pkgPrice" data-id="${esc(p.id)}" aria-label="Harga ${esc(p.name)}">`}</td>
+    <td>${ro?`<span class="pill ${p.active?"t-ok":"t-muted"}">${p.active?"Aktif":"Nonaktif"}</span>`:`<button class="toggle ${p.active?"on":"off"}" data-act="togglePkg" data-id="${esc(p.id)}">${p.active?"Aktif":"Nonaktif"}</button>`}</td></tr>`).join("")}
   </tbody></table></section>`;
 }
 function renderQr(){
@@ -773,6 +815,8 @@ function renderQr(){
     </section>
     <aside class="card panel">
       <h2>Pengaturan</h2>
+      <div class="note small"><b>Alamat di QR:</b> <span class="mono">${esc(S.publicUrl||location.origin)}</span>${S.local?`<br>Server lokal: HP pelanggan harus tersambung ke WiFi kafe. Atur router supaya IP komputer server tetap, lalu cetak ulang kartu kalau alamat ini berubah.`:""}${/localhost|127\.0\.0\.1/.test(S.publicUrl||location.origin)?`<br><b class="crit-text">Alamat ini tidak bisa dibuka HP lain. Sambungkan server ke WiFi dulu.</b>`:""}</div>
+      <hr>
       <label class="f" for="brandIn">Nama tempat<input type="text" id="brandIn" maxlength="40" data-bind="brandDraft" value="${esc(UI.brandDraft??S.brand)}"></label>
       <button class="btn primary" data-act="saveBrand">Simpan nama</button>
       <hr>
@@ -788,27 +832,90 @@ function renderQr(){
 }
 function renderMenu(){
   return `<div class="row"><h1 class="grow">Menu Canon Cafe</h1><span class="small muted">Tandai “Habis” agar menu langsung tidak bisa dipesan di HP pelanggan.</span></div>
-  <p class="small muted">Gambar bawaan adalah ilustrasi. Ganti dengan foto asli; foto otomatis dipotong 4:3 dan dikecilkan.</p>
+  <p class="small muted">${isOwner()?"Gambar bawaan adalah ilustrasi. Ganti dengan foto asli; foto otomatis dipotong 4:3 dan dikecilkan.":"Harga dan foto hanya bisa diubah akun pemilik."}</p>
   <div class="card scroll-x"><table class="mtable"><thead><tr><th>Foto</th><th>Menu</th><th>Kategori</th><th>Harga</th><th>Status</th></tr></thead><tbody>
   ${S.menu.map(m=>`<tr>
     <td style="min-width:120px"><img class="athumb" src="${imgOf(m)}" alt="${esc(m.name)}">
-      <div class="row small" style="margin-top:6px;gap:10px"><label class="btn" style="min-height:30px;padding:2px 10px;font-size:12.5px" for="up-${esc(m.id)}">Ganti foto</label><input class="sr" type="file" accept="image/*" id="up-${esc(m.id)}" data-change="photo" data-id="${esc(m.id)}">
-      ${m.photoUrl?`<button class="btn ghost" style="min-height:30px;padding:2px 4px;font-size:12.5px" data-act="resetPhoto" data-id="${esc(m.id)}">Pakai ilustrasi</button>`:""}</div></td>
+      ${isOwner()?`<div class="row small" style="margin-top:6px;gap:10px"><label class="btn" style="min-height:30px;padding:2px 10px;font-size:12.5px" for="up-${esc(m.id)}">Ganti foto</label><input class="sr" type="file" accept="image/*" id="up-${esc(m.id)}" data-change="photo" data-id="${esc(m.id)}">
+      ${m.photoUrl?`<button class="btn ghost" style="min-height:30px;padding:2px 4px;font-size:12.5px" data-act="resetPhoto" data-id="${esc(m.id)}">Pakai ilustrasi</button>`:""}</div>`:""}</td>
     <td><b>${esc(m.name)}</b><div class="small muted">${esc(m.desc||"")}</div></td>
     <td>${esc(m.cat)}</td>
-    <td><input type="number" id="price-${esc(m.id)}" min="1000" max="1000000" step="500" value="${Number(m.price)||0}" data-change="price" data-id="${esc(m.id)}" aria-label="Harga ${esc(m.name)}"></td>
+    <td>${isOwner()?`<input type="number" id="price-${esc(m.id)}" min="1000" max="1000000" step="500" value="${Number(m.price)||0}" data-change="price" data-id="${esc(m.id)}" aria-label="Harga ${esc(m.name)}">`:`<span class="num">${rp(m.price)}</span>`}</td>
     <td><button class="toggle ${m.available===false?"off":"on"}" data-act="toggleMenu" data-id="${esc(m.id)}">${m.available===false?"Habis":"Tersedia"}</button></td>
   </tr>`).join("")}
   </tbody></table></div>`;
 }
 function renderLogin(){
+  if (S.setup) return `<main class="login-wrap"><form class="card panel login" id="setupForm">
+    ${lockup("lg")}
+    <h1>Buat akun pemilik</h1>
+    <p class="small muted">Sekali saja, untuk pemasangan pertama. ${S.local?"Kode setup tampil di jendela server pada komputer kafe.":"Kode setup = nilai STAFF_PASSWORD di Environment Variables Vercel."}</p>
+    <label class="f" for="suCode">Kode setup<input type="text" id="suCode" inputmode="numeric" autocomplete="one-time-code" required></label>
+    <label class="f" for="suName">Nama<input type="text" id="suName" maxlength="40" autocomplete="name" required placeholder="mis. Akmal"></label>
+    <label class="f" for="suUser">Username<input type="text" id="suUser" maxlength="30" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="huruf kecil, mis. akmal"></label>
+    <label class="f" for="suPw">Password<input type="password" id="suPw" autocomplete="new-password" required minlength="8"></label>
+    <label class="f" for="suPw2">Ulangi password<input type="password" id="suPw2" autocomplete="new-password" required minlength="8"></label>
+    <button class="btn primary block lg" type="submit">Buat akun & masuk</button>
+    <p class="small muted">Setelah masuk, buat akun untuk tiap kasir dan dapur di menu “Akun staf”. Jangan berbagi satu akun.</p>
+  </form></main>`;
   return `<main class="login-wrap"><form class="card panel login" id="loginForm">
     ${lockup("lg")}
     <h1>Masuk staf</h1>
-    <label class="f" for="pw">Password staf<input type="password" id="pw" autocomplete="current-password" required minlength="8"></label>
-    <button class="btn primary block lg" type="submit" ${UI.busy?"disabled":""}>${UI.busy?"Memeriksa…":"Masuk"}</button>
-    <p class="small muted">Password diatur pemilik di Vercel (STAFF_PASSWORD). Sesi berlaku 12 jam di perangkat ini.</p>
+    <label class="f" for="lgUser">Username<input type="text" id="lgUser" maxlength="30" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label class="f" for="pw">Password<input type="password" id="pw" autocomplete="current-password" required></label>
+    <button class="btn primary block lg" type="submit">Masuk</button>
+    <p class="small muted">Akun dibuat oleh pemilik. Lupa password? Minta pemilik meresetnya. Sesi berlaku 12 jam di perangkat ini.</p>
   </form></main>`;
+}
+const ACTION_LABEL={login:"Masuk",login_gagal:"Gagal masuk",setup_gagal:"Kode setup salah",buat_pemilik:"Buat akun pemilik",tambah_akun:"Tambah akun",ubah_akun:"Ubah akun",reset_password:"Reset password",ganti_password:"Ganti password sendiri",
+  terima_tunai:"Terima tunai",terima_qris_kasir:"Terima QRIS di kasir",status_diproses:"Pesanan dibuat",status_siap:"Pesanan siap",status_selesai:"Pesanan diantar",status_batal:"Pesanan dibatalkan",
+  mulai_main:"Mulai main",tambah_waktu:"Tambah waktu",jeda_main:"Jeda",lanjut_main:"Lanjut main",pindah_meja:"Pindah meja",stop_main:"Stop & tagih",bayar_meja:"Bayar tagihan meja",batal_main:"Batalkan sesi",
+  meja_perawatan:"Meja perawatan",meja_siap:"Meja siap",ubah_tarif:"Ubah tarif",ubah_harga_paket:"Ubah harga paket",paket_aktif:"Paket aktif",paket_nonaktif:"Paket nonaktif",
+  ubah_harga:"Ubah harga menu",menu_tersedia:"Menu tersedia",menu_habis:"Menu habis",ganti_foto:"Ganti foto menu",hapus_foto:"Hapus foto menu",tambah_meja:"Tambah meja",ganti_qr:"Ganti kode QR",ubah_nama:"Ubah nama tempat"};
+function detailText(d){
+  if (!d || typeof d!=="object") return "";
+  return Object.entries(d).filter(([,v])=>v!==null&&v!==undefined).map(([k,v])=>{
+    if (v && typeof v==="object" && "dari" in v) return `${k}: ${typeof v.dari==="object"?"…":v.dari} → ${typeof v.ke==="object"?"…":v.ke}`;
+    if (typeof v==="number" && /total|rp|biaya/.test(k)) return `${k} ${rp(v)}`;
+    return `${k}: ${typeof v==="object"?JSON.stringify(v):v}`;
+  }).join(" · ");
+}
+function renderAkun(){
+  const roleSel=(id,cur,disabled)=>`<select data-change="role" data-id="${esc(id)}" ${disabled?"disabled":""} aria-label="Peran">${["pemilik","kasir","dapur"].map(r=>`<option value="${r}" ${cur===r?"selected":""}>${ROLE_LABEL[r]}</option>`).join("")}</select>`;
+  const me=S.user&&S.user.id;
+  return `<div class="row"><h1 class="grow">Akun staf</h1><span class="small muted">Tiap orang punya akun sendiri, jadi semua aksi tercatat atas namanya.</span></div>
+  <div class="split">
+  <section class="card scroll-x"><table class="mtable"><thead><tr><th>Nama</th><th>Username</th><th>Peran</th><th>Status</th><th>Terakhir masuk</th><th></th></tr></thead><tbody>
+    ${(S.users||[]).map(u=>`<tr class="${u.active?"":"muted"}">
+      <td><b>${esc(u.name)}</b>${u.id===me?` <span class="pill t-info">Anda</span>`:""}</td>
+      <td class="mono">${esc(u.username)}</td>
+      <td>${roleSel(u.id,u.role,u.id===me)}</td>
+      <td><span class="pill ${u.active?"t-ok":"t-muted"}">${u.active?"Aktif":"Nonaktif"}</span></td>
+      <td class="small">${u.lastLogin?dateTime(u.lastLogin):"Belum pernah"}</td>
+      <td><div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn" data-act="openReset" data-id="${esc(u.id)}">Reset password</button>
+        ${u.id===me?"":`<button class="btn ${u.active?"danger":""}" data-act="toggleUser" data-id="${esc(u.id)}">${u.active?"Nonaktifkan":"Aktifkan"}</button>`}</div></td></tr>`).join("")||`<tr><td colspan="6"><div class="empty">Memuat akun…</div></td></tr>`}
+  </tbody></table></section>
+  <aside class="card panel">
+    <h2>Tambah akun</h2>
+    <label class="f" for="newName">Nama<input type="text" id="newName" maxlength="40" data-bind="newName" value="${esc(UI.newName)}" placeholder="mis. Budi"></label>
+    <label class="f" for="newUser">Username<input type="text" id="newUser" maxlength="30" autocapitalize="none" spellcheck="false" data-bind="newUser" value="${esc(UI.newUser)}" placeholder="mis. budi"></label>
+    <label class="f" for="newRole">Peran<select id="newRole" data-bind="newRole">${["kasir","dapur","pemilik"].map(r=>`<option value="${r}" ${UI.newRole===r?"selected":""}>${ROLE_LABEL[r]}</option>`).join("")}</select></label>
+    <label class="f" for="newPw">Password awal (min. 8 karakter)<input type="text" id="newPw" maxlength="128" autocomplete="off" data-bind="newPw" value="${esc(UI.newPw)}"></label>
+    <button class="btn primary" data-act="addUser">Tambah akun</button>
+    <hr>
+    <ul class="small" style="margin:0;padding-left:18px;display:grid;gap:4px">
+      <li><b>Pemilik</b>: semua, termasuk laporan, tarif, harga, QR meja, dan akun.</li>
+      <li><b>Kasir</b>: meja billiard, kasir, dapur, tandai menu habis. Tidak bisa ubah harga/tarif atau lihat laporan.</li>
+      <li><b>Dapur</b>: layar dapur dan tandai menu habis saja.</li>
+      <li>Nonaktifkan akun orang yang berhenti kerja. Dia langsung keluar dari semua perangkat.</li>
+    </ul>
+  </aside>
+  </div>
+  <section class="card scroll-x"><div class="row" style="padding:12px 14px 0"><h2 class="grow">Aktivitas terbaru</h2><button class="btn" data-act="reloadLog">Muat ulang</button></div>
+    <table class="mtable"><thead><tr><th>Waktu</th><th>Siapa</th><th>Aksi</th><th>Rincian</th></tr></thead><tbody>
+    ${(S.log||[]).map(x=>`<tr><td class="small num" style="white-space:nowrap">${dateTime(x.at)}</td><td class="mono small">${esc(x.actor||"—")}</td>
+      <td><span class="${/gagal|batal/.test(x.action)?"crit-text":""}">${esc(ACTION_LABEL[x.action]||x.action)}</span></td><td class="small muted">${esc([x.entity && !/^[0-9a-f-]{36}$/.test(x.entity)?x.entity:"", detailText(x.detail)].filter(Boolean).join(" · "))}</td></tr>`).join("")||`<tr><td colspan="4"><div class="empty">Belum ada aktivitas.</div></td></tr>`}
+    </tbody></table></section>`;
 }
 
 /* ================== Modal ================== */
@@ -865,6 +972,21 @@ function renderModal(){
     body=`<p class="small muted">Hanya untuk salah input (misalnya salah meja). Sesi batal tidak ditagih dan tercatat di audit log beserta alasannya.</p>
       <label class="f" for="cancelReason">Alasan<input type="text" id="cancelReason" maxlength="120" data-bind="cancelReason" value="${esc(UI.cancelReason)}" placeholder="mis. salah pilih meja"></label>
       <button class="btn dangerfill block" data-act="doCancelSess">Batalkan sesi</button>`;
+  }
+  if (m.type==="pw"){
+    title="Ganti password · "+(S.user?S.user.name:"");
+    body=`<p class="small muted">Masuk sebagai <b>${esc(S.user?S.user.username:"")}</b> (${esc(S.user?ROLE_LABEL[S.user.role]:"")}). Setelah diganti, perangkat lain yang memakai akun ini otomatis keluar.</p>
+      <label class="f" for="pwOld">Password sekarang<input type="password" id="pwOld" autocomplete="current-password"></label>
+      <label class="f" for="pwNew">Password baru (min. 8 karakter)<input type="password" id="pwNew" autocomplete="new-password"></label>
+      <label class="f" for="pwNew2">Ulangi password baru<input type="password" id="pwNew2" autocomplete="new-password"></label>
+      <button class="btn primary block" data-act="doPw">Simpan password baru</button>`;
+  }
+  if (m.type==="reset"){
+    title="Reset password · "+m.u.name;
+    body=`<p class="small muted">Untuk akun <b class="mono">${esc(m.u.username)}</b> yang lupa password. Semua sesi lama akun ini langsung keluar. Sampaikan password baru langsung ke orangnya.</p>
+      <label class="f" for="rsPw">Password baru (min. 8 karakter)<input type="text" id="rsPw" autocomplete="off"></label>
+      <label class="f" for="rsPw2">Ulangi password baru<input type="text" id="rsPw2" autocomplete="off"></label>
+      <button class="btn primary block" data-act="doReset">Simpan password baru</button>`;
   }
   if (m.type==="bill"){
     const s=m.data.session;
@@ -1007,18 +1129,26 @@ function renderLanding(){
 }
 
 /* ================== Render root ================== */
+const SCROLLERS=[".phone",".sheet",".scroll-x",".cats",".modal",".tabs"];
+let keepScroll=true;
+function toTop(){ keepScroll=false; }
+function saveScroll(){ const m=[]; for(const sel of SCROLLERS) document.querySelectorAll(sel).forEach((el,i)=>{ if(el.scrollTop||el.scrollLeft) m.push([sel,i,el.scrollTop,el.scrollLeft]); }); return m; }
+function restoreScroll(m){ for(const [sel,i,t,l] of m){ const el=document.querySelectorAll(sel)[i]; if(el){ el.scrollTop=t; el.scrollLeft=l; } } }
 function render(){
+  const sc=keepScroll?saveScroll():[]; const wy=window.scrollY; const jump=!keepScroll; keepScroll=true;
   const ae=document.activeElement; const fid=ae&&ae.id; let ss=null,se=null;
   try { if(fid&&ae.selectionStart!=null){ ss=ae.selectionStart; se=ae.selectionEnd; } } catch(e) {}
   const app=document.getElementById("app");
   if (S.mode==="customer") app.innerHTML=renderCustomer();
   else if (S.mode==="staff") {
     if (!S.staffChecked) app.innerHTML=`<main class="login-wrap"><p class="muted">Memuat…</p></main>`;
-    else if (!S.staff) { if(!document.getElementById("loginForm")) app.innerHTML=renderLogin(); return; }
-    else { const v={meja:renderFloor,kasir:renderKasir,dapur:renderDapur,laporan:renderLaporan,tarif:renderTarif,qr:renderQr,menu:renderMenu}[UI.view]||renderFloor; app.innerHTML=staffTop()+`<main class="staff">${v()}</main>`; }
+    else if (!S.staff) { const want=S.setup?"setupForm":"loginForm"; if(!document.getElementById(want)) app.innerHTML=renderLogin(); return; }
+    else { if(!myViews().includes(UI.view)) UI.view=myViews()[0]||"meja";
+      const v={meja:renderFloor,kasir:renderKasir,dapur:renderDapur,laporan:renderLaporan,tarif:renderTarif,qr:renderQr,menu:renderMenu,akun:renderAkun}[UI.view]||renderFloor; app.innerHTML=staffTop()+`<main class="staff">${v()}</main>`; }
   }
   else app.innerHTML=renderLanding();
   if (fid){ const el=document.getElementById(fid); if(el && el!==document.activeElement){ el.focus({preventScroll:true}); try{ if(ss!=null) el.setSelectionRange(ss,se); }catch(e){} } }
+  if (jump) window.scrollTo(0,0); else { restoreScroll(sc); if(window.scrollY!==wy) window.scrollTo(0,wy); }
   tick();
 }
 function tick(){
@@ -1054,16 +1184,33 @@ document.addEventListener("click", e=>{
 });
 document.addEventListener("input", e=>{ const b=e.target.dataset&&e.target.dataset.bind; if(b) UI[b]=e.target.value; });
 document.addEventListener("submit", async e=>{
-  if (e.target.id!=="loginForm") return;
+  const id=e.target.id; if (id!=="loginForm" && id!=="setupForm") return;
   e.preventDefault();
-  const pw=document.getElementById("pw"); const val=pw.value;
-  UI.busy=true; e.target.querySelector("button").disabled=true;
-  try { await api("login",{password:val}); pw.value=""; S.staff=true; UI.busy=false; render(); enterStaff(); }
-  catch(err) { UI.busy=false; e.target.querySelector("button").disabled=false; toast(err.message,"crit"); pw.select(); }
+  const v=x=>(document.getElementById(x)||{}).value||"";
+  const btn=e.target.querySelector("button[type=submit]");
+  let body, op;
+  if (id==="setupForm"){
+    if (v("suPw")!==v("suPw2")) return toast("Ulangi password belum sama.","crit");
+    op="setup"; body={code:v("suCode").trim(), name:v("suName"), username:v("suUser").trim().toLowerCase(), password:v("suPw")};
+  } else { op="login"; body={username:v("lgUser").trim().toLowerCase(), password:v("pw")}; }
+  btn.disabled=true; btn.textContent="Memeriksa…";
+  try {
+    const j=await api(op,body);
+    for (const f of e.target.querySelectorAll("input[type=password]")) f.value="";
+    S.staff=true; S.user=j.user; S.setup=false;
+    if (!myViews().includes(UI.view)) UI.view=myViews()[0]||"meja";
+    render(); enterStaff();
+  } catch(err) {
+    btn.disabled=false; btn.textContent=id==="setupForm"?"Buat akun & masuk":"Masuk"; toast(err.message,"crit");
+    if (err.status===409 && id==="setupForm"){ S.setup=false; render(); return; }
+    const pw=document.getElementById(id==="setupForm"?"suPw":"pw"); if(pw) pw.select();
+  }
 });
 document.addEventListener("keydown", e=>{
   if (e.key==="Enter" && UI.modal && e.target.id==="startName") { e.preventDefault(); A.doStart(); }
   if (e.key==="Enter" && UI.modal && e.target.id==="cancelReason") { e.preventDefault(); A.doCancelSess(); }
+  if (e.key==="Enter" && UI.modal && UI.modal.type==="pw" && e.target.tagName==="INPUT") { e.preventDefault(); A.doPw(); }
+  if (e.key==="Enter" && UI.modal && UI.modal.type==="reset" && e.target.tagName==="INPUT") { e.preventDefault(); A.doReset(); }
 });
 document.addEventListener("change", e=>{
   const c=e.target.dataset&&e.target.dataset.change; if(!c) return;
@@ -1076,6 +1223,10 @@ document.addEventListener("change", e=>{
     const v=Math.round(Number(e.target.value));
     if (!(v>=0 && v<=2000000)) { toast("Harga paket Rp0–Rp2.000.000.","crit"); render(); return; }
     attempt(api("packageUpdate",{id:e.target.dataset.id, price:v}),"Harga paket diperbarui.").then(()=>loadTarif());
+  }
+  if (c==="role"){
+    const u=S.users.find(x=>x.id===e.target.dataset.id); const to=e.target.value; if(!u||u.role===to) return;
+    attempt(api("userUpdate",{id:u.id, role:to}),`${u.name} sekarang ${ROLE_LABEL[to]}. Sesi lamanya keluar, dia perlu masuk lagi.`).then(r=>{ if(!r) render(); loadUsers(); });
   }
   if (c==="repDate"){ if(e.target.value){ UI.repDate=e.target.value; S.report=null; render(); loadReport(); } }
   if (c==="photo"){
@@ -1092,6 +1243,8 @@ document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ if(UI.modal) A.c
   const m=p.match(/^\/m\/([A-Za-z0-9_-]{6,40})$/);
   if (m){ S.mode="customer"; UI.token=m[1]; render(); loadTable().then(()=>{ menuT=Date.now(); loadMine(); schedule(); }); return; }
   if (p==="/staf"){ S.mode="staff"; UI.view=STAFF_VIEWS.includes(location.hash.slice(1))?location.hash.slice(1):"meja"; render();
-    api("me").then(j=>{ S.staff=!!j.staff; }).catch(()=>{}).finally(()=>{ S.staffChecked=true; render(); if(S.staff) enterStaff(); }); return; }
+    api("me").then(j=>{ S.staff=!!j.staff; S.user=j.user||null; S.setup=!!j.setup; S.local=!!j.local; S.publicUrl=j.publicUrl||""; if(j.brand) S.brand=j.brand;
+      if (S.staff && !myViews().includes(UI.view)) UI.view=myViews()[0]||"meja"; })
+      .catch(e=>{ if(e.status>=500) toast(e.message,"crit"); }).finally(()=>{ S.staffChecked=true; render(); if(S.staff) enterStaff(); }); return; }
   S.mode="landing"; render();
 })();

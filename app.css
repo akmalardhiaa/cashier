@@ -304,3 +304,9 @@ ol.top li{display:flex;gap:10px}
   body:not(.pr) .card{background:#fff;color:#000;border-color:#ccc}
   body:not(.pr) .tile.gold .v{color:#000;background:none}
 }
+
+/* akun staf */
+.btn.who{gap:8px;padding-inline:10px}
+.btn.who .pill{font-size:11.5px}
+tr.muted td{opacity:.55}
+@media (max-width:720px){ .btn.who>span:first-child{max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} }

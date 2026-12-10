@@ -1,8 +1,10 @@
 // Canon Billiard — satu Vercel Function untuk seluruh API.
 // Pelanggan (QR di meja): cek waktu main & tagihan, pesan F&B (masuk tagihan meja atau bayar langsung), panggil operator.
 // Staf (wajib login): peta meja + timer, mulai/tambah/jeda/pindah/stop main, tagihan, kasir F&B, dapur, tarif & paket, laporan.
+// Akun per orang (pemilik / kasir / dapur). Bisa jalan di Vercel + Postgres, atau di komputer kafe (lokal/server.mjs + PGlite).
 import pg from "pg";
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const { Pool } = pg;
 const TAX_RATE = 0.10;          // PB1 (F&B)
@@ -47,18 +49,25 @@ const DEFAULT_RATES = { pool: [15000, 20000, 25000], vip: [25000, 30000, 35000],
 const BANDS = [["Siang", 11, 14], ["Sore", 14, 17], ["Malam", 17, 27]];
 
 /* ---------------- infrastruktur ---------------- */
-let pool = null;
+// Database: Postgres (DATABASE_URL, mis. Neon) atau penyedia lain yang dipasang lewat useDatabase()
+// — dipakai mode lokal untuk PGlite. Penyedia cukup punya query(text, params) dan connect().
+let pool = null, provider = null;
+export function useDatabase(p) { provider = p; readyP = null; secretCache = null; }
 function db() {
+  if (provider) return provider;
   if (!process.env.DATABASE_URL) throw fail(503, "Database belum tersambung. Pasang Neon di Vercel dan hubungkan ke project ini, lalu deploy ulang.");
   if (!pool) pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10000 });
   return pool;
 }
+const isLocal = () => process.env.KR_LOCAL === "1";
 function fail(status, message, extra) { const e = new Error(message); e.status = status; e.expose = true; if (extra) e.extra = extra; return e; }
 const token = (n = 9) => crypto.randomBytes(n).toString("base64url");
-const q = (text, params) => db().query(text, params);
+// Query di dalam tx() otomatis memakai koneksi transaksi itu (penting untuk PGlite yang hanya punya satu koneksi).
+const txStore = new AsyncLocalStorage();
+const q = (text, params) => (txStore.getStore() || db()).query(text, params);
 async function tx(fn) {
   const c = await db().connect();
-  try { await c.query("BEGIN"); const r = await fn(c); await c.query("COMMIT"); return r; }
+  try { await c.query("BEGIN"); const r = await txStore.run(c, () => fn(c)); await c.query("COMMIT"); return r; }
   catch (e) { try { await c.query("ROLLBACK"); } catch {} throw e; }
   finally { c.release(); }
 }
@@ -141,6 +150,13 @@ async function migrate() {
         at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS login_attempts (
         ip_hash text PRIMARY KEY, fails integer NOT NULL DEFAULT 0, window_start timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS staff_users (
+        id text PRIMARY KEY, username text NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9._-]{3,30}$'),
+        name text NOT NULL, role text NOT NULL CHECK (role IN ('pemilik','kasir','dapur')),
+        pass_hash text NOT NULL, active boolean NOT NULL DEFAULT true, token_ver integer NOT NULL DEFAULT 1,
+        created_at timestamptz NOT NULL DEFAULT now(), last_login timestamptz);
+      ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS actor text;
+      CREATE INDEX IF NOT EXISTS audit_at ON audit_log (at DESC);
     `);
     const { rows: [m] } = await c.query("SELECT count(*)::int AS n FROM menu_items");
     if (m.n === 0) {
@@ -167,12 +183,30 @@ async function migrate() {
     }
     await c.query("INSERT INTO settings (key,value) VALUES ('brand','Canon Billiard') ON CONFLICT DO NOTHING");
     await c.query("INSERT INTO settings (key,value) VALUES ('rates',$1) ON CONFLICT DO NOTHING", [JSON.stringify(DEFAULT_RATES)]);
+    // Kunci penanda tangan cookie staf: acak, disimpan di database (tidak bergantung pada password).
+    await c.query("INSERT INTO settings (key,value) VALUES ('session_secret',$1) ON CONFLICT DO NOTHING", [crypto.randomBytes(32).toString("base64url")]);
+    // Kode setup untuk membuat akun pemilik pertama (mode lokal; di Vercel dipakai STAFF_PASSWORD).
+    const { rows: [u] } = await c.query("SELECT count(*)::int AS n FROM staff_users");
+    if (u.n === 0) await c.query("INSERT INTO settings (key,value) VALUES ('setup_code',$1) ON CONFLICT DO NOTHING", [String(crypto.randomInt(100000, 1000000))]);
   });
 }
+// Untuk server lokal: tampilkan kode setup di layar selama akun pemilik belum dibuat.
+export async function setupCode() {
+  await ready();
+  const { rows: [u] } = await q("SELECT count(*)::int AS n FROM staff_users");
+  if (u.n > 0) return null;
+  const env = process.env.STAFF_PASSWORD || "";
+  if (env.length >= 8) return env;
+  const { rows: [s] } = await q("SELECT value FROM settings WHERE key='setup_code'");
+  return s?.value || null;
+}
+export { ready };
 
 /* ---------------- helpers ---------------- */
 function ipHash(req) {
-  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket?.remoteAddress || "";
+  // Di jaringan lokal tidak ada proxy tepercaya: header X-Forwarded-For bisa dipalsukan, jadi pakai alamat soket.
+  const fwd = isLocal() ? "" : String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  const ip = fwd || req.socket?.remoteAddress || "";
   return crypto.createHash("sha256").update("kr-ip:" + ip).digest("hex").slice(0, 24);
 }
 function str(v, max, field) {
@@ -288,8 +322,9 @@ async function playOf(t) {
   delete o.customerName; delete o.payRef;
   return o;
 }
-async function audit(req, action, entityId, detail) {
-  await q("INSERT INTO audit_log (action, entity_id, detail, ip_hash) VALUES ($1,$2,$3,$4)", [action, entityId || null, detail ? JSON.stringify(detail) : null, ipHash(req)]);
+async function audit(req, action, entityId, detail, actor) {
+  await q("INSERT INTO audit_log (action, entity_id, detail, ip_hash, actor) VALUES ($1,$2,$3,$4,$5)",
+    [action, entityId || null, detail ? JSON.stringify(detail) : null, ipHash(req), actor || req.user?.username || null]);
 }
 function uniqueViolation(e) { return e && e.code === "23505"; }
 
@@ -324,14 +359,59 @@ async function report(date) {
   };
 }
 
-/* ---------------- sesi staf ---------------- */
-function staffPassword() {
-  const p = process.env.STAFF_PASSWORD || "";
-  if (p.length < 8) throw fail(503, "Password staf belum diatur. Tambahkan STAFF_PASSWORD (minimal 8 karakter) di Environment Variables Vercel, lalu deploy ulang.");
-  return p;
+/* ---------------- akun & sesi staf ---------------- */
+// Peran: pemilik = semua; kasir = operasional meja, kasir, dapur; dapur = layar dapur & stok menu.
+const ROLES = ["pemilik", "kasir", "dapur"];
+const ROLE_LABEL = { pemilik: "Pemilik", kasir: "Kasir", dapur: "Dapur" };
+const ROLE_OPS = {
+  kasir: new Set(["board", "status", "cashpaid", "resolveCall", "tarif", "sessionStart", "sessionExtend", "sessionPause", "sessionResume",
+    "sessionMove", "sessionStop", "sessionPay", "sessionCancel", "sessionDetail", "tableMaint", "menuAll", "menuUpdate", "passwordChange"]),
+  dapur: new Set(["board", "status", "menuAll", "menuUpdate", "passwordChange"])
+};
+const canDo = (role, op) => role === "pemilik" || !!ROLE_OPS[role]?.has(op);
+const RE_USER = /^[a-z0-9._-]{3,30}$/;
+const SCRYPT = { N: 16384, r: 8, p: 1, len: 32 };
+function scryptAsync(pw, salt, o) {
+  return new Promise((ok, no) => crypto.scrypt(pw, salt, o.len, { N: o.N, r: o.r, p: o.p, maxmem: 64 * 1024 * 1024 }, (e, k) => e ? no(e) : ok(k)));
 }
-const sessKey = () => crypto.createHash("sha256").update("kr-session:" + (process.env.STAFF_PASSWORD || "") + ":" + (process.env.DATABASE_URL || "")).digest();
-function signSession(exp) { const p = String(exp); return p + "." + crypto.createHmac("sha256", sessKey()).update(p).digest("base64url"); }
+async function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const k = await scryptAsync(pw, salt, SCRYPT);
+  return `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$${salt.toString("base64url")}$${k.toString("base64url")}`;
+}
+async function verifyPassword(pw, stored) {
+  const [alg, N, r, p, salt, hash] = String(stored || "").split("$");
+  if (alg !== "scrypt" || !salt || !hash) return false;
+  const want = Buffer.from(hash, "base64url");
+  const got = await scryptAsync(String(pw), Buffer.from(salt, "base64url"), { N: Number(N), r: Number(r), p: Number(p), len: want.length });
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+// Hash palsu supaya waktu respons sama meski username tidak ada.
+let dummyHash = null;
+async function checkLogin(username, pw) {
+  const { rows: [u] } = await q("SELECT * FROM staff_users WHERE username=$1", [username]);
+  if (!dummyHash) dummyHash = await hashPassword("tidak-dipakai-" + token(6));
+  const ok = await verifyPassword(pw, u ? u.pass_hash : dummyHash);
+  return ok && u && u.active ? u : null;
+}
+function newPassword(v, label = "Password") {
+  const pw = typeof v === "string" ? v : "";
+  if (pw.length < 8) throw fail(400, `${label} minimal 8 karakter.`);
+  if (pw.length > 128) throw fail(400, `${label} terlalu panjang.`);
+  return pw;
+}
+let secretCache = null;
+async function sessKey() {
+  if (!secretCache) {
+    const { rows: [s] } = await q("SELECT value FROM settings WHERE key='session_secret'");
+    secretCache = crypto.createHash("sha256").update("kr-session:" + (s?.value || "")).digest();
+  }
+  return secretCache;
+}
+async function signSession(u) {
+  const p = Buffer.from(JSON.stringify({ u: u.id, v: u.token_ver, e: Date.now() + SESSION_HOURS * 3600e3 })).toString("base64url");
+  return p + "." + crypto.createHmac("sha256", await sessKey()).update(p).digest("base64url");
+}
 function readCookie(req, name) {
   for (const part of String(req.headers.cookie || "").split(";")) {
     const i = part.indexOf("="); if (i < 0) continue;
@@ -339,18 +419,38 @@ function readCookie(req, name) {
   }
   return null;
 }
-function isStaff(req) {
-  if ((process.env.STAFF_PASSWORD || "").length < 8) return false;
-  const tok = readCookie(req, "kr_staff"); if (!tok) return false;
-  const [p, mac] = tok.split("."); if (!p || !mac) return false;
-  if (!(Number(p) > Date.now())) return false;
-  const good = Buffer.from(crypto.createHmac("sha256", sessKey()).update(p).digest("base64url"));
+// Akun staf dari cookie: tanda tangan valid, belum kedaluwarsa, akun aktif, dan versi token sama
+// (ganti password / nonaktifkan akun / ganti peran langsung mengeluarkan semua sesi lama orang itu).
+async function staffUser(req) {
+  const tok = readCookie(req, "kr_staff"); if (!tok) return null;
+  const [p, mac] = tok.split("."); if (!p || !mac) return null;
+  const good = Buffer.from(crypto.createHmac("sha256", await sessKey()).update(p).digest("base64url"));
   const got = Buffer.from(mac);
-  return got.length === good.length && crypto.timingSafeEqual(got, good);
+  if (got.length !== good.length || !crypto.timingSafeEqual(got, good)) return null;
+  let d; try { d = JSON.parse(Buffer.from(p, "base64url").toString()); } catch { return null; }
+  if (!d || !(Number(d.e) > Date.now()) || typeof d.u !== "string") return null;
+  const { rows: [u] } = await q("SELECT id, username, name, role, active, token_ver FROM staff_users WHERE id=$1", [d.u]);
+  return u && u.active && u.token_ver === d.v ? u : null;
 }
-function setSessionCookie(res, value, maxAge) {
-  res.setHeader("Set-Cookie", `kr_staff=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`);
+// Cookie "Secure" wajib di HTTPS (Vercel). Di WiFi kafe server lokal memakai http biasa,
+// dan browser menolak cookie Secure lewat http, jadi atribut itu hanya dipasang bila koneksinya HTTPS.
+function setSessionCookie(req, res, value, maxAge) {
+  const secure = !isLocal() || !!req.socket?.encrypted;
+  res.setHeader("Set-Cookie", `kr_staff=${value}; HttpOnly;${secure ? " Secure;" : ""} SameSite=Strict; Path=/; Max-Age=${maxAge}`);
 }
+async function loginRateCheck(ip) {
+  const { rows: [a] } = await q("SELECT fails, window_start > now() - interval '15 minutes' AS recent FROM login_attempts WHERE ip_hash=$1", [ip]);
+  if (a && a.recent && a.fails >= 5) throw fail(429, "Terlalu banyak percobaan. Coba lagi 15 menit lagi.");
+}
+async function loginFailed(ip) {
+  await q(`INSERT INTO login_attempts (ip_hash, fails, window_start) VALUES ($1,1,now())
+           ON CONFLICT (ip_hash) DO UPDATE SET
+             fails = CASE WHEN login_attempts.window_start > now() - interval '15 minutes' THEN login_attempts.fails + 1 ELSE 1 END,
+             window_start = CASE WHEN login_attempts.window_start > now() - interval '15 minutes' THEN login_attempts.window_start ELSE now() END`, [ip]);
+}
+const userOut = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, roleLabel: ROLE_LABEL[u.role],
+  active: u.active, lastLogin: ms(u.last_login), createdAt: ms(u.created_at) });
+const publicUrl = () => String(process.env.PUBLIC_URL || process.env.KR_PUBLIC_URL || "").replace(/\/+$/, "");
 
 /* ---------------- operasi publik (pelanggan) ---------------- */
 const CALL_REASONS = ["pelayan", "mulai", "perpanjang", "bill"];
@@ -484,30 +584,62 @@ const PUBLIC = {
     return { ok: true };
   },
 
-  async me(b, req) { return { staff: isStaff(req) }; },
-
-  async login(b, req, res) {
-    const pw = staffPassword();
-    const ip = ipHash(req);
-    const { rows: [a] } = await q("SELECT fails, window_start > now() - interval '15 minutes' AS recent FROM login_attempts WHERE ip_hash=$1", [ip]);
-    if (a && a.recent && a.fails >= 5) throw fail(429, "Terlalu banyak percobaan. Coba lagi 15 menit lagi.");
-    const given = crypto.createHash("sha256").update(String(b.password || "")).digest();
-    const real = crypto.createHash("sha256").update(pw).digest();
-    if (!crypto.timingSafeEqual(given, real)) {
-      await q(`INSERT INTO login_attempts (ip_hash, fails, window_start) VALUES ($1,1,now())
-               ON CONFLICT (ip_hash) DO UPDATE SET
-                 fails = CASE WHEN login_attempts.window_start > now() - interval '15 minutes' THEN login_attempts.fails + 1 ELSE 1 END,
-                 window_start = CASE WHEN login_attempts.window_start > now() - interval '15 minutes' THEN login_attempts.window_start ELSE now() END`, [ip]);
-      await audit(req, "login_gagal");
-      throw fail(401, "Password salah.");
-    }
-    await q("DELETE FROM login_attempts WHERE ip_hash=$1", [ip]);
-    setSessionCookie(res, signSession(Date.now() + SESSION_HOURS * 3600e3), SESSION_HOURS * 3600);
-    await audit(req, "login");
-    return { staff: true };
+  async me(b, req) {
+    const u = await staffUser(req);
+    const { rows: [n] } = await q("SELECT count(*)::int AS n FROM staff_users");
+    return { staff: !!u, user: u ? userOut(u) : null, setup: n.n === 0, local: isLocal(), publicUrl: publicUrl(), brand: await brand() };
   },
 
-  async logout(b, req, res) { setSessionCookie(res, "", 0); return { staff: false }; }
+  async login(b, req, res) {
+    const ip = ipHash(req);
+    await loginRateCheck(ip);
+    const username = String(b.username || "").trim().toLowerCase().slice(0, 40);
+    const u = RE_USER.test(username) ? await checkLogin(username, String(b.password || "").slice(0, 200)) : null;
+    if (!u) {
+      await loginFailed(ip);
+      await audit(req, "login_gagal", null, { username }, username || null);
+      throw fail(401, "Username atau password salah.");
+    }
+    await q("DELETE FROM login_attempts WHERE ip_hash=$1", [ip]);
+    await q("UPDATE staff_users SET last_login=now() WHERE id=$1", [u.id]);
+    setSessionCookie(req, res, await signSession(u), SESSION_HOURS * 3600);
+    await audit(req, "login", null, null, u.username);
+    return { staff: true, user: userOut(u) };
+  },
+
+  // Membuat akun pemilik pertama. Hanya bisa sekali (selama belum ada akun) dan wajib kode setup:
+  // di server lokal kode tampil di layar komputer server; di Vercel pakai nilai STAFF_PASSWORD.
+  async setup(b, req, res) {
+    const ip = ipHash(req);
+    await loginRateCheck(ip);
+    const code = await setupCode();
+    if (!code) throw fail(409, "Akun pemilik sudah dibuat. Silakan masuk.");
+    const given = crypto.createHash("sha256").update(String(b.code || "")).digest();
+    if (!crypto.timingSafeEqual(given, crypto.createHash("sha256").update(code).digest())) {
+      await loginFailed(ip);
+      await audit(req, "setup_gagal");
+      throw fail(401, "Kode setup salah. Lihat kode di layar komputer server.");
+    }
+    const name = str(b.name, 40, "Nama"); if (!name) throw fail(400, "Nama wajib diisi.");
+    const username = need(RE_USER, String(b.username || "").trim().toLowerCase(), "Username 3–30 karakter: huruf kecil, angka, titik, minus, atau garis bawah.");
+    const hash = await hashPassword(newPassword(b.password));
+    const u = await tx(async c => {
+      await c.query("SELECT pg_advisory_xact_lock(820418)");
+      const { rows: [n] } = await c.query("SELECT count(*)::int AS n FROM staff_users");
+      if (n.n > 0) throw fail(409, "Akun pemilik sudah dibuat. Silakan masuk.");
+      const { rows: [x] } = await c.query(
+        "INSERT INTO staff_users (id, username, name, role, pass_hash, last_login) VALUES ($1,$2,$3,'pemilik',$4,now()) RETURNING *",
+        ["u" + token(6), username, name, hash]);
+      await c.query("DELETE FROM settings WHERE key='setup_code'");
+      return x;
+    });
+    await q("DELETE FROM login_attempts WHERE ip_hash=$1", [ip]);
+    setSessionCookie(req, res, await signSession(u), SESSION_HOURS * 3600);
+    await audit(req, "buat_pemilik", null, { username }, u.username);
+    return { staff: true, user: userOut(u) };
+  },
+
+  async logout(b, req, res) { setSessionCookie(req, res, "", 0); return { staff: false }; }
 };
 
 /* ---------------- operasi staf ---------------- */
@@ -525,7 +657,7 @@ async function freeTable(c, id) {
   return t;
 }
 const STAFF = {
-  async board() {
+  async board(b, req) {
     await q(`UPDATE orders SET status='batal', cancelled_by='sistem', updated_at=now()
               WHERE status='menunggu_bayar' AND ((pay_method='tunai' AND created_at < now() - interval '${CASH_TTL_MIN} minutes')
                  OR (pay_method='qris' AND expires_at < now() - interval '30 minutes'))`);
@@ -542,12 +674,14 @@ const STAFF = {
       calls: calls.map(c => ({ tableId: c.table_id, tableName: c.table_name, at: ms(c.at), reason: c.reason })),
       floor: tables.map(t => ({ id: t.id, name: t.name, area: t.area || "", kind: t.kind, maint: t.maint })),
       sessions: sess.map(s => sessionOut(s, s.fnb, R, now)),
-      today: await report(bizDate(now))
+      // Ringkasan pendapatan tidak dikirim ke akun dapur.
+      today: req.user?.role === "dapur" ? null : await report(bizDate(now))
     };
   },
   async status(b, req) {
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
     if (typeof b.to !== "string" || !Object.hasOwn(NEXT, b.to)) throw fail(400, "Status tidak valid.");
+    if (req.user?.role === "dapur" && !["diproses", "siap"].includes(b.to)) throw fail(403, "Akun dapur hanya bisa menandai pesanan dibuat dan siap.");
     // Pesanan "masuk tagihan meja" belum dibayar, jadi masih boleh dibatalkan selama belum mulai dibuat.
     const cond = b.to === "batal" ? "(status='menunggu_bayar' OR (status='antri' AND pay_status='tab'))" : "status = ANY($3::text[])";
     const params = b.to === "batal" ? [id, b.to] : [id, b.to, NEXT[b.to]];
@@ -558,13 +692,16 @@ const STAFF = {
     await audit(req, "status_" + b.to, id, { code: o.code });
     return { ok: true };
   },
+  // Pesanan "bayar di kasir": kasir menerima tunai, atau pelanggan scan QRIS statis kasir
+  // (ditekan setelah notifikasi dana masuk terlihat di HP/EDC kasir).
   async cashpaid(b, req) {
     const id = need(RE_UUID, b.id, "Pesanan tidak valid.");
+    const qris = b.method === "qris";
     const { rows: [o] } = await q(
-      `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(), pay_ref='TUNAI'
-        WHERE id=$1 AND status='menunggu_bayar' AND pay_method='tunai' RETURNING code, total`, [id]);
+      `UPDATE orders SET pay_status='paid', status='antri', paid_at=now(), updated_at=now(), pay_ref=$2, pay_method=$3
+        WHERE id=$1 AND status='menunggu_bayar' AND pay_method='tunai' RETURNING code, total`, [id, qris ? "QRIS-KASIR" : "TUNAI", qris ? "qris" : "tunai"]);
     if (!o) throw fail(409, "Pesanan ini sudah dibayar atau dibatalkan.");
-    await audit(req, "terima_tunai", id, { code: o.code, total: o.total });
+    await audit(req, qris ? "terima_qris_kasir" : "terima_tunai", id, { code: o.code, total: o.total });
     return { ok: true };
   },
   async resolveCall(b) {
@@ -750,6 +887,7 @@ const STAFF = {
   async menuAll() { const { rows } = await q(MENU_SQL); return { menu: rows.map(menuOut) }; },
   async menuUpdate(b, req) {
     const id = need(RE_ID, b.id, "Menu tidak valid.");
+    if (b.price !== undefined && req.user?.role !== "pemilik") throw fail(403, "Hanya pemilik yang bisa mengubah harga.");
     if (b.price !== undefined) {
       const p = Number(b.price);
       if (!Number.isInteger(p) || p < 1000 || p > 1000000) throw fail(400, "Harga harus antara Rp1.000 dan Rp1.000.000.");
@@ -810,6 +948,76 @@ const STAFF = {
     await q("INSERT INTO settings (key,value) VALUES ('brand',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", [name]);
     await audit(req, "ubah_nama", null, { name });
     return { ok: true };
+  },
+
+  /* ----- akun staf (pemilik), ganti password sendiri (semua) ----- */
+  async users() {
+    const { rows } = await q("SELECT * FROM staff_users ORDER BY active DESC, CASE role WHEN 'pemilik' THEN 0 WHEN 'kasir' THEN 1 ELSE 2 END, name");
+    return { users: rows.map(userOut), roles: ROLES.map(r => ({ id: r, label: ROLE_LABEL[r] })) };
+  },
+  async userAdd(b, req) {
+    const name = str(b.name, 40, "Nama"); if (!name) throw fail(400, "Nama wajib diisi.");
+    const username = need(RE_USER, String(b.username || "").trim().toLowerCase(), "Username 3–30 karakter: huruf kecil, angka, titik, minus, atau garis bawah.");
+    if (!ROLES.includes(b.role)) throw fail(400, "Pilih peran: pemilik, kasir, atau dapur.");
+    const hash = await hashPassword(newPassword(b.password));
+    try { await q("INSERT INTO staff_users (id, username, name, role, pass_hash) VALUES ($1,$2,$3,$4,$5)", ["u" + token(6), username, name, b.role, hash]); }
+    catch (e) { if (uniqueViolation(e)) throw fail(409, `Username ${username} sudah dipakai.`); throw e; }
+    await audit(req, "tambah_akun", username, { nama: name, peran: b.role });
+    return { ok: true };
+  },
+  async userUpdate(b, req) {
+    const id = need(RE_ID, b.id, "Akun tidak valid.");
+    const r = await tx(async c => {
+      const { rows: [u] } = await c.query("SELECT * FROM staff_users WHERE id=$1 FOR UPDATE", [id]);
+      if (!u) throw fail(404, "Akun tidak ditemukan.");
+      if (b.role !== undefined && !ROLES.includes(b.role)) throw fail(400, "Peran tidak valid.");
+      const role = b.role ?? u.role, active = b.active === undefined ? u.active : !!b.active;
+      const name = b.name === undefined ? u.name : str(b.name, 40, "Nama");
+      if (!name) throw fail(400, "Nama wajib diisi.");
+      if (u.id === req.user.id && (role !== u.role || !active)) throw fail(400, "Peran dan status akun sendiri tidak bisa diubah. Minta pemilik lain.");
+      if (u.role === "pemilik" && u.active && (role !== "pemilik" || !active)) {
+        const { rows: [n] } = await c.query("SELECT count(*)::int AS n FROM staff_users WHERE role='pemilik' AND active AND id<>$1", [id]);
+        if (!n.n) throw fail(409, "Harus ada minimal satu pemilik yang aktif.");
+      }
+      // Ganti peran / nonaktifkan: semua sesi lama orang itu langsung keluar.
+      const bump = role !== u.role || active !== u.active ? 1 : 0;
+      await c.query("UPDATE staff_users SET role=$2, active=$3, name=$4, token_ver=token_ver+$5 WHERE id=$1", [id, role, active, name, bump]);
+      return { u, role, active, name };
+    });
+    const d = {};
+    if (r.role !== r.u.role) d.peran = { dari: r.u.role, ke: r.role };
+    if (r.active !== r.u.active) d.aktif = r.active;
+    if (r.name !== r.u.name) d.nama = { dari: r.u.name, ke: r.name };
+    await audit(req, "ubah_akun", r.u.username, d);
+    return { ok: true };
+  },
+  async userResetPassword(b, req, res) {
+    const id = need(RE_ID, b.id, "Akun tidak valid.");
+    const hash = await hashPassword(newPassword(b.password, "Password baru"));
+    const { rows: [u] } = await q("UPDATE staff_users SET pass_hash=$2, token_ver=token_ver+1 WHERE id=$1 RETURNING *", [id, hash]);
+    if (!u) throw fail(404, "Akun tidak ditemukan.");
+    if (u.id === req.user.id) setSessionCookie(req, res, await signSession(u), SESSION_HOURS * 3600);
+    await audit(req, "reset_password", u.username);
+    return { ok: true };
+  },
+  async passwordChange(b, req, res) {
+    const ip = ipHash(req);
+    await loginRateCheck(ip);
+    const { rows: [u] } = await q("SELECT * FROM staff_users WHERE id=$1", [req.user.id]);
+    if (!(await verifyPassword(String(b.old || "").slice(0, 200), u.pass_hash))) {
+      await loginFailed(ip);
+      throw fail(401, "Password lama salah.");
+    }
+    const pw = newPassword(b.password, "Password baru");
+    if (pw === b.old) throw fail(400, "Password baru harus berbeda dari yang lama.");
+    const { rows: [x] } = await q("UPDATE staff_users SET pass_hash=$2, token_ver=token_ver+1 WHERE id=$1 RETURNING *", [u.id, await hashPassword(pw)]);
+    setSessionCookie(req, res, await signSession(x), SESSION_HOURS * 3600);   // perangkat ini tetap masuk, perangkat lain keluar
+    await audit(req, "ganti_password", u.username);
+    return { ok: true };
+  },
+  async auditLog() {
+    const { rows } = await q("SELECT at, actor, action, entity_id, detail FROM audit_log ORDER BY at DESC, id DESC LIMIT 150");
+    return { log: rows.map(r => ({ at: ms(r.at), actor: r.actor || "", action: r.action, entity: r.entity_id || "", detail: r.detail || null })) };
   }
 };
 function fail400(msg) { throw fail(400, msg); }
@@ -840,7 +1048,10 @@ export default async function handler(req, res) {
     const op = String(b.op || "");
     let fn = Object.hasOwn(PUBLIC, op) ? PUBLIC[op] : null;
     if (!fn && Object.hasOwn(STAFF, op)) {
-      if (!isStaff(req)) return res.status(401).json({ error: "Sesi staf habis. Silakan masuk lagi.", code: "auth" });
+      const u = await staffUser(req);
+      if (!u) return res.status(401).json({ error: "Sesi staf habis. Silakan masuk lagi.", code: "auth" });
+      if (!canDo(u.role, op)) return res.status(403).json({ error: `Akun ${ROLE_LABEL[u.role]} tidak punya akses untuk ini. Minta pemilik.` });
+      req.user = u;
       fn = STAFF[op];
     }
     if (!fn) return res.status(404).json({ error: "Operasi tidak dikenal." });
