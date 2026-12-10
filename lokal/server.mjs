@@ -54,6 +54,21 @@ const db = await openDatabase(DB_DIR);
 const api = await import(new URL("../api/index.js", import.meta.url).href);
 api.useDatabase(db);
 const code = await api.setupCode();   // sekaligus menyiapkan tabel
+const CODE_FILE = path.join(DATA, "KODE-SETUP.txt");
+const genCode = code && /^\d{6}$/.test(code);   // kode acak dari server (bukan STAFF_PASSWORD)
+if (genCode) {
+  fs.writeFileSync(CODE_FILE, `KODE SETUP: ${code}\r\n\r\nMasukkan kode ini di halaman /staf untuk membuat akun pemilik (sekali saja).\r\n` +
+    `File ini terhapus otomatis setelah akun pemilik dibuat.\r\n`);
+  // Hapus file & beri tahu di layar begitu akun pemilik dibuat.
+  const t = setInterval(async () => {
+    try {
+      if (await api.setupCode()) return;
+      clearInterval(t); fs.rmSync(CODE_FILE, { force: true });
+      console.log("\n  Akun pemilik sudah dibuat. Kode setup tidak berlaku lagi; semua orang masuk pakai username & password.\n");
+    } catch {}
+  }, 3000);
+  t.unref();
+} else fs.rmSync(CODE_FILE, { force: true });
 
 /* ---------------- backup harian ---------------- */
 async function backup(reason) {
@@ -139,10 +154,16 @@ server.listen(PORT, async () => {
   console.log(`  Di komputer ini  : http://localhost:${PORT}/staf`);
   console.log(`  QR meja memakai  : ${base}`);
   if (!lan.length) console.log("\n  ! Komputer ini belum tersambung ke WiFi/LAN. Tablet & HP belum bisa membuka web.");
-  if (code) console.log(`\n  AKUN PEMILIK BELUM DIBUAT.\n  Buka dashboard staf, lalu masukkan KODE SETUP: ${code}\n`);
   console.log(`  Data & backup    : ${path.relative(ROOT, DATA) || "."}${path.sep}`);
   console.log(`${line}\n  Jangan tutup jendela ini selama kafe buka. Tekan Ctrl+C untuk mematikan.\n${line}\n`);
   await backup("saat mulai");
+  // Kode setup dicetak paling akhir supaya tidak tertukar dengan angka lain (mis. jam di nama file backup).
+  if (code) {
+    console.log(`\n${line}\n  AKUN PEMILIK BELUM DIBUAT\n  Buka ${base}/staf lalu isi "Kode setup" dengan:\n`);
+    console.log(`        KODE SETUP:  ${code}\n`);
+    if (genCode) console.log(`  Kode yang sama juga ada di file ${path.relative(ROOT, CODE_FILE)}`);
+    console.log(line + "\n");
+  }
   setInterval(() => backup("harian"), 24 * 3600e3).unref();
 });
 

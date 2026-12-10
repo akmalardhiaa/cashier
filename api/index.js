@@ -622,7 +622,9 @@ const PUBLIC = {
     if (!crypto.timingSafeEqual(given, crypto.createHash("sha256").update(code).digest())) {
       await loginFailed(ip);
       await audit(req, "setup_gagal");
-      throw fail(401, "Kode setup salah. Lihat kode di layar komputer server.");
+      throw fail(401, isLocal()
+        ? "Kode setup salah. Pakai 6 angka setelah tulisan KODE SETUP di jendela server (bukan angka di nama file backup), atau buka file data\\KODE-SETUP.txt di folder aplikasi."
+        : "Kode setup salah.");
     }
     const name = str(b.name, 40, "Nama"); if (!name) throw fail(400, "Nama wajib diisi.");
     const username = need(RE_USER, String(b.username || "").trim().toLowerCase(), "Username 3–30 karakter: huruf kecil, angka, titik, minus, atau garis bawah.");
