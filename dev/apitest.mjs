@@ -1,6 +1,6 @@
 // Tes API & keamanan. Jalankan dengan server hidup dan database KOSONG:
 //   Postgres/Vercel-mode : STAFF_PASSWORD=uji-coba-123 node dev/apitest.mjs
-//   mode lokal (PGlite)  : SETUP_CODE=<kode di layar server> BASE=http://localhost:8080 node dev/apitest.mjs
+//   mode lokal (PGlite)  : SETUP_CODE=<kode di layar server> BASE=http://localhost:8282 node dev/apitest.mjs
 import { chargeRange, bizHour, sessionCalc } from '../api/index.js';
 const BASE=process.env.BASE||'http://localhost:3000', B=BASE+'/api';
 const jars={owner:'', kasir:'', kasir2:'', dapur:'', anon:''}; let jar='owner', lastSetCookie='';

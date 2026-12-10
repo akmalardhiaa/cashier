@@ -16,7 +16,7 @@ HP pemilik, dan HP pelanggan membuka web lewat WiFi kafe. Internet hanya perlu s
 1. Pasang **Node.js 22 LTS** dari nodejs.org.
 2. Salin folder ini ke komputer server, lalu klik dua kali **`start-lokal.bat`** (Windows) atau jalankan `npm run lokal`.
    Pertama kali, komponen dipasang otomatis (butuh internet sekali). Kalau Windows Firewall bertanya, izinkan untuk **jaringan pribadi**.
-3. Jendela server menampilkan alamat, mis. `http://192.168.1.10:8080/staf`, dan **kode setup**.
+3. Jendela server menampilkan alamat, mis. `http://192.168.1.10:8282/staf`, dan **kode setup**.
    Buka alamat itu, masukkan kode setup, lalu buat akun pemilik.
 4. Di menu **Akun staf**, buat akun untuk tiap kasir dan dapur. Di menu **QR meja**, unduh dan cetak kartu QR.
 5. Di router, atur **IP tetap** (DHCP reservation) untuk komputer server supaya alamat di kartu QR tidak berubah.
@@ -27,7 +27,7 @@ Catatan:
   Salin folder `data/backup` ke flashdisk/cloud secara berkala. Pulihkan: matikan server, lalu `npm run restore -- data/backup/<file>.tar.gz`.
 - Font, pustaka QR, dan ZIP sudah dibundel di `vendor/`, jadi tampilan tetap sama tanpa internet.
 - Tanpa internet, QRIS dicatat manual: pelanggan scan QRIS statis kasir, kasir menekan **"Sudah bayar QRIS"** setelah notifikasi dana masuk terlihat di HP/EDC.
-- Pengaturan opsional: `PORT` (default 8080), `PUBLIC_URL` (alamat di QR, default IP WiFi komputer), `DATA_DIR`, `BACKUP_KEEP`.
+- Pengaturan opsional: `PORT` (default 8282, ubah di baris `set PORT=` dalam `start-lokal.bat`), `PUBLIC_URL` (alamat di QR, default IP WiFi komputer), `DATA_DIR`, `BACKUP_KEEP`.
 
 ## Akun staf & peran
 
@@ -102,7 +102,7 @@ DATABASE_URL=postgres://postgres:kedai@localhost:5432/kedai STAFF_PASSWORD=uji-c
 
 # mode lokal tanpa Postgres (database di ./data):
 DEMO_PAYMENTS=1 npm run lokal
-# tes (folder data KOSONG): SETUP_CODE=<kode di layar> BASE=http://localhost:8080 node dev/apitest.mjs
+# tes (folder data KOSONG): SETUP_CODE=<kode di layar> BASE=http://localhost:8282 node dev/apitest.mjs
 ```
 
 ## Data yang masih contoh (cek ke pemilik)

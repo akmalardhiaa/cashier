@@ -3,8 +3,8 @@
 //   Windows : klik dua kali start-lokal.bat
 //   lainnya : npm run lokal
 // Pengaturan lewat variabel lingkungan (opsional):
-//   PORT=8080            port web
-//   PUBLIC_URL=http://192.168.1.10:8080   alamat yang dicetak di QR meja (default: IP WiFi komputer ini)
+//   PORT=8282            port web (bukan 8080, karena 8080 sering dipakai Jenkins/Tomcat)
+//   PUBLIC_URL=http://192.168.1.10:8282   alamat yang dicetak di QR meja (default: IP WiFi komputer ini)
 //   DATA_DIR=./data      lokasi database & backup
 //   BACKUP_KEEP=14       jumlah backup harian yang disimpan
 import http from "node:http";
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { openDatabase } from "./db.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const PORT = Number(process.env.PORT || 8080);
+const PORT = Number(process.env.PORT || 8282);
 const DATA = path.resolve(ROOT, process.env.DATA_DIR || "data");
 const DB_DIR = path.join(DATA, "db");
 const BACKUP_DIR = path.join(DATA, "backup");
@@ -117,13 +117,20 @@ const server = http.createServer(async (req, res) => {
   res.statusCode = 404; res.end("Tidak ditemukan");
 });
 
-server.on("error", e => {
-  if (e.code === "EADDRINUSE") console.error(`\nPort ${PORT} sudah dipakai. Mungkin server ini sudah jalan di jendela lain, atau atur PORT lain.`);
-  else console.error(e);
+server.on("error", async e => {
+  if (e.code === "EADDRINUSE" || e.code === "EACCES") {
+    console.error(`\n  ! Port ${PORT} sudah dipakai program lain (mis. Jenkins, Tomcat, XAMPP) atau server ini sudah jalan di jendela lain.`);
+    console.error(`    Kalau yang terbuka di http://localhost:${PORT} bukan Canon Billiard, ganti port:`);
+    console.error(`    buka start-lokal.bat dengan Notepad, ubah angka di baris "set PORT=${PORT}" (mis. 8383), simpan, lalu jalankan lagi.\n`);
+  } else console.error(e);
+  try { await db.close(); } catch {}
+  try { fs.rmSync(PID_FILE, { force: true }); } catch {}
   process.exit(1);
 });
 
-server.listen(PORT, "0.0.0.0", async () => {
+// Tanpa host: Node mendengar di IPv6 + IPv4 sekaligus, jadi bentrok port dengan program lain langsung ketahuan
+// (bukan diam-diam terbagi: localhost ke program lain, WiFi ke sini).
+server.listen(PORT, async () => {
   const base = process.env.PUBLIC_URL || process.env.KR_PUBLIC_URL;
   const line = "─".repeat(62);
   console.log(`\n${line}\n  Canon Billiard — server lokal sudah jalan\n${line}`);
