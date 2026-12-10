@@ -56,7 +56,11 @@ export function useDatabase(p) { provider = p; readyP = null; secretCache = null
 function db() {
   if (provider) return provider;
   if (!process.env.DATABASE_URL) throw fail(503, "Database belum tersambung. Pasang Neon di Vercel dan hubungkan ke project ini, lalu deploy ulang.");
-  if (!pool) pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10000 });
+  if (!pool) {
+    pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10000 });
+    // Neon memutus koneksi idle (scale-to-zero). Tanpa listener ini, Node menganggapnya error fatal dan proses mati.
+    pool.on("error", e => console.error("pg idle client:", e.message));
+  }
   return pool;
 }
 const isLocal = () => process.env.KR_LOCAL === "1";
